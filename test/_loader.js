@@ -136,6 +136,19 @@ function makeSandbox() {
         getLoop() {
             return this._loop;
         },
+        // Host global autoplay/auto-exit contract (slopsmith core exposes
+        // these when the "Autoplay & auto-exit" option ships). Tests flip
+        // `_autoplayExit` and inspect `_holdCount` / `_releaseCount` to
+        // assert the summary claims and performs the return-to-menu.
+        _autoplayExit: false,
+        get autoplayExit() { return this._autoplayExit; },
+        _holdCount: 0,
+        _releaseCount: 0,
+        holdAutoExit() {
+            this._holdCount++;
+            const self = this;
+            return function release() { self._releaseCount++; };
+        },
     };
     // window must reference the sandbox itself so the plugin's
     // `window.playSong = ...` assignments and reads work. Some tests
@@ -152,7 +165,7 @@ function loadDetectionCore({ sandboxBeforeRun } = {}) {
     const src = fs.readFileSync(SCRIPT_PATH, 'utf8');
     const sandbox = makeSandbox();
     // Hook for tests that need to inject globals before the plugin's
-    // top-level code runs (e.g. window.slopsmithDesktop for the desktop
+    // top-level code runs (e.g. window.feedBackDesktop for the desktop
     // bridge path). The hook receives the sandbox object directly so it
     // can mutate navigator/window etc. without round-tripping through
     // exports.
@@ -178,6 +191,7 @@ function loadDetectionCore({ sandboxBeforeRun } = {}) {
         '_ndConstraintCheckString', '_ndScoreChord',
         '_ndClassifyTiming', '_ndClassifyPitch', '_ndMakeJudgment',
         '_ndMultiplierForStreak', '_ndIsStreakMilestone', '_ndGradeFor',
+        '_ndComputeBestDelta', '_ndPickHeroAction',
         'createNoteDetector',
     ];
     const missing = required.filter(name => typeof sandbox[name] !== 'function');
@@ -259,6 +273,8 @@ function loadDetectionCore({ sandboxBeforeRun } = {}) {
                 notes: r.notes ? r.notes.map(toSF) : r.notes,
                 chord: r.chord,
                 hit: r.hit,
+                clean: r.clean,
+                looseReason: r.looseReason,
                 timingState: r.timingState,
                 timingError: r.timingError,
                 pitchState: r.pitchState,
@@ -295,9 +311,29 @@ function loadDetectionCore({ sandboxBeforeRun } = {}) {
         },
         calibrateOffsetMs: sandbox._ndCalibrateOffsetMs,
         // Game-scoring pure helpers (points / multiplier / grade layer).
+        scoringHealthy: sandbox._ndScoringHealthy,
         multiplierForStreak: sandbox._ndMultiplierForStreak,
         isStreakMilestone: sandbox._ndIsStreakMilestone,
         gradeFor: sandbox._ndGradeFor,
+        // Drill conductor pure decision fns (ported from slopsmith 1.39.1).
+        drillRampDecision: sandbox._ndDrillRampDecision,
+        drillPassScore: sandbox._ndDrillPassScore,
+        // Auto-drill (contiguous-miss trigger) pure fns.
+        autoDrillShouldTrigger: sandbox._ndAutoDrillShouldTrigger,
+        autoDrillRange: sandbox._ndAutoDrillRange,
+        // Backward-seek re-open decision (ported from slopsmith 1.39.1).
+        keysToReopenOnSeek: sandbox._ndKeysToReopenOnSeek,
+        // Clean/loose hit grade (ported from slopsmith 1.39.1).
+        gradeClean: sandbox._ndGradeClean,
+        computeBestDelta: sandbox._ndComputeBestDelta,
+        pickHeroAction: sandbox._ndPickHeroAction,
+        // Results-card share helpers (pure — image/clipboard paths are
+        // browser-only and not exposed).
+        instrumentLabel: sandbox._ndInstrumentLabel,
+        songArtUrl: sandbox._ndSongArtUrl,
+        shareCardText: sandbox._ndShareCardText,
+        shareCardFilename: sandbox._ndShareCardFilename,
+        autoSaveFilename: sandbox._ndAutoSaveFilename,
         createNoteDetector: sandbox.createNoteDetector,
         // Drill-mode tests: expose the slopsmith stub so tests can
         // drive synthetic `loop:restart` etc. and toggle the loop

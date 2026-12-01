@@ -171,6 +171,17 @@
 // flag, instance registry, playSong-hook retry counter) lives on it
 // so reassignments land on the canonical object, not on a fresh
 // module-scope copy.
+// ── Desktop-bridge back-compat ──────────────────────────────────────────────
+// The host renamed window.slopsmithDesktop → window.feedBackDesktop
+// (got-feedback/feedBack-desktop#40). On desktop builds that still expose only
+// the legacy name, alias it so the feedBackDesktop reads below work on every
+// desktop in any release order. No-op in the browser and on the new bridge.
+try {
+    if (typeof window !== 'undefined' && !window.feedBackDesktop && window.slopsmithDesktop) {
+        window.feedBackDesktop = window.slopsmithDesktop;
+    }
+} catch (_) { /* frozen window — ignore */ }
+
 const _ndShared = (window.__ndShared = window.__ndShared || {
     model: null,          // CREPE/SPICE model (single ~20 MB load)
     modelLoading: false,
@@ -228,6 +239,31 @@ if (!_ndShared.diagnosticReturn) {
 // they're the same objects as `window.__ndShared.*`.
 const _ndInstances = _ndShared.instances;
 
+// ── ML note-detection gate (cross-instance, refcounted) ────────────────────
+// The desktop engine's polyphonic ML detector (Basic Pitch) defaults OFF and
+// is the most expensive thing in the audio engine. On the default desktop path
+// scoring runs through the harmonic-comb engine NoteVerifier and NOTHING reads
+// the ML detector (the engine-verifier tick returns before matchNotes and uses
+// getRawPitch for the live glow). ML is read only in native-frame detection and
+// the non-verifier fallback. So we arm the engine ML pipeline (via the new
+// setNoteDetectionEnabled bridge) only while at least one detector instance is
+// actually in a mode that reads ML — keyed per instance so one instance
+// disarming can't suspend ML for another still using it. No-op on a downlevel
+// addon that predates the bridge method (ML then runs as before — fail-safe).
+if (!_ndShared.mlGateWanters) _ndShared.mlGateWanters = new Set();
+if (typeof _ndShared.mlGateOn !== 'boolean') _ndShared.mlGateOn = false;
+function _ndSyncMlGate(token, wantsMl, audio) {
+    const wanters = _ndShared.mlGateWanters;
+    if (wantsMl) wanters.add(token); else wanters.delete(token);
+    const desired = wanters.size > 0;
+    if (desired === _ndShared.mlGateOn) return;          // already in the right state
+    if (!audio || typeof audio.setNoteDetectionEnabled !== 'function') return;
+    try {
+        audio.setNoteDetectionEnabled(desired);
+        _ndShared.mlGateOn = desired;                    // commit only on success → retries on failure
+    } catch (_) { /* downlevel / transient — leave state so a later sync retries */ }
+}
+
 const _ND_DIAGNOSTIC_FILENAME_MARKERS = [
     'slopsmith-diagnostic-basic-guitar.sloppak',
 ];
@@ -280,7 +316,35 @@ const _ND_AUTO_ENABLE_RETRY_MS = 1500;
 // exact build that produced it. The script tag has no `import`/`fetch`
 // hook to read package.json at load time, so this is the single
 // hand-maintained constant the diagnostic path keys off of.
-const _ND_VERSION = '1.15.2';
+const _ND_VERSION = '1.32.0';
+
+// Bleed-rescue tuning for the low-bass blind spot. A bass DI's fundamental is
+// weaker than its 2nd harmonic and an open string / neighbour often rings the
+// loudest bin in the band, so a present low note fails the single-peak pitch
+// check. When that happens we confirm the EXPECTED note directly by its
+// harmonic comb. Ported from slopsmith note_detect 1.39.1 (primitive recall
+// 59%→72% on a clean bass take); see _ndHarmonicCombCount / tools/probe-bleed.js.
+const _ND_HARMONIC_FALLBACK_MAX_HZ = 140;   // ~C#3; covers the whole 4-string bass blind spot
+const _ND_HARMONIC_FALLBACK_RATIOS = [1, 2, 3, 4, 5];
+const _ND_HARMONIC_FALLBACK_HALF_CENTS = 80; // ±half-window around each harmonic (≈1.5 coarse low bins)
+const _ND_HARMONIC_FALLBACK_PEAK_FRAC = 0.40; // each counted harmonic ≥ this fraction of the band peak
+const _ND_HARMONIC_FALLBACK_MIN_HARMONICS = 3; // need this many coherent harmonics to accept
+
+// Low-energy comb rescue for low power chords (E5/A5/B5 near the nut) played
+// with distortion or palm-muting. Those pile energy into upper harmonics, so
+// the fundamental's own band drops below the 3% "ringing" bar even though the
+// note is plainly there — the string reads silent and the chord bins as a
+// "partial chord" miss (the tester's report). Below the 3% gate but at/above
+// this floor, a low note is not conceded on energy alone: the same strict
+// harmonic-comb test above must confirm it. The floor keeps a genuinely dead
+// string out — a low string's band already holds ~1% of a flat-noise spectrum
+// just from its width, so the floor sits clear of that. Calibration knob: if
+// on-device chugs still miss, lower it and watch for false positives.
+const _ND_LOW_ENERGY_RESCUE_FLOOR = 0.015; // band-energy fraction; rescue eligible in [floor, 0.03)
+// Post-miss PRESENCE check (coaching fault attribution, not hit/miss): how many
+// coherent harmonics of the expected note must appear for us to say the player
+// DID play it (so the miss is a detector blind-spot, not a no-play).
+const _ND_PRESENCE_MIN_COMB = 2;
 
 // Audio processing constants
 const _ND_MIN_YIN_SAMPLES = 4096;  // enough for low E at 48kHz (need tau=585, halfLen=2048)
@@ -392,9 +456,22 @@ function _ndVerifyParamsFor(arrangement) {
 // Ibanez/Schecter 8-string standard tuning.
 const _ND_TUNING_BASS_4 = [28, 33, 38, 43];                   // E1 A1 D2 G2
 const _ND_TUNING_BASS_5 = [23, 28, 33, 38, 43];               // B0 E1 A1 D2 G2
+const _ND_TUNING_BASS_6 = [23, 28, 33, 38, 43, 48];           // B0 E1 A1 D2 G2 C3
 const _ND_TUNING_GUITAR_6 = [40, 45, 50, 55, 59, 64];         // E2 A2 D3 G3 B3 E4
 const _ND_TUNING_GUITAR_7 = [35, 40, 45, 50, 55, 59, 64];     // B1 E2 A2 D3 G3 B3 E4
 const _ND_TUNING_GUITAR_8 = [30, 35, 40, 45, 50, 55, 59, 64]; // F#1 B1 E2 A2 D3 G3 B3 E4
+
+// Calibration-wizard instrument presets (standalone, no song to read tuning
+// from). Each maps to an arrangement + stringCount that _ndStandardMidiFor
+// turns into the per-string open-note tuning above.
+const _CAL_WIZARD_INSTRUMENT_CONFIGS = [
+    { id: 'bass-4',   label: '4-string bass',          arrangement: 'bass',   stringCount: 4 },
+    { id: 'bass-5',   label: '5-string bass',          arrangement: 'bass',   stringCount: 5 },
+    { id: 'bass-6',   label: '6-string bass',          arrangement: 'bass',   stringCount: 6 },
+    { id: 'guitar-6', label: '6-string guitar',        arrangement: 'guitar', stringCount: 6 },
+    { id: 'guitar-7', label: '7-string guitar',        arrangement: 'guitar', stringCount: 7 },
+    { id: 'guitar-8', label: '8-string guitar',        arrangement: 'guitar', stringCount: 8 },
+];
 
 function _ndArrangementKindFromName(name) {
     return /bass/i.test(String(name || '')) ? 'bass' : 'guitar';
@@ -402,6 +479,7 @@ function _ndArrangementKindFromName(name) {
 
 function _ndStandardMidiFor(arrangement, stringCount) {
     if (arrangement === 'bass') {
+        if (stringCount === 6) return _ND_TUNING_BASS_6;
         return stringCount === 5 ? _ND_TUNING_BASS_5 : _ND_TUNING_BASS_4;
     }
     if (stringCount === 8) return _ND_TUNING_GUITAR_8;
@@ -621,6 +699,602 @@ function _ndGradeFor(accuracy) {
         : 'F';
 }
 
+// "Beat your best" delta for the results card — compares this run's accuracy to
+// the stored personal best for the same song+arrangement. Pure; localStorage
+// I/O lives in _ndReadSongBest/_ndWriteSongBest. `prev` is null/undefined on a
+// first clear (caller renders nothing then — you can't beat a best you don't
+// have yet). Guilt guard: it only reports the positive/neutral facts (a gain,
+// a tie, or your standing best); the caller never renders a red "−N%".
+function _ndComputeBestDelta(prev, cur) {
+    const a = Math.round(Number(cur && cur.accuracy) || 0);
+    if (!prev) return { first: true, newBest: true, accDelta: 0, bestAcc: a };
+    const pa = Math.round(Number(prev.accuracy) || 0);
+    return { first: false, newBest: a > pa, accDelta: a - pa, bestAcc: Math.max(a, pa) };
+}
+
+// Contextual hero CTA — which action gets the emphasised (primary) slot on the
+// results card, chosen from the SHAPE of the result so the nudge points at the
+// highest-value next step instead of always "retry the whole song". Deliberate-
+// practice principle: when the failure is LOCALIZED to one section, drilling it
+// beats grinding bars you already own. Pure + tunable; the caller resolves the
+// section's loop range and renders. Everything stays a suggestion — nothing is
+// gated, and Retry remains available even when it isn't the hero.
+//   ctx: { accuracy, canRetry, sections: [{ name, acc|null }] }  (acc null = no
+//   notes in that section — skipped). Returns { kind, sectionName?, reason }.
+//     'practice-section' — one section is the clear weak outlier; drill it.
+//     'retry'            — broadly rough / no clear outlier; replay the whole.
+const _ND_HERO_SOLID_ACC = 80;     // overall must be at least this to localize
+const _ND_HERO_SECTION_PASS = 90;  // ...and the outlier still below a clean pass
+const _ND_HERO_SECTION_GAP = 15;   // ...and this many points under the overall
+function _ndPickHeroAction(ctx) {
+    const acc = Math.round(Number(ctx && ctx.accuracy) || 0);
+    const canRetry = !!(ctx && ctx.canRetry);
+    const sections = (ctx && Array.isArray(ctx.sections)) ? ctx.sections : [];
+    const fallback = {
+        kind: 'retry',
+        // Only nudge "run it back" when a retry is actually offered — otherwise
+        // the reason line would tell the user to replay with no Retry button.
+        reason: (canRetry && acc < 60) ? 'Run it back — try it a touch slower.' : '',
+    };
+    if (!canRetry || !sections.length) return fallback;
+    let weakest = null;
+    for (const s of sections) {
+        if (!s || s.acc == null) continue;          // skip sections with no notes
+        const a = Math.round(Number(s.acc) || 0);
+        if (!weakest || a < weakest.acc) weakest = { name: s.name, acc: a };
+    }
+    if (weakest
+        && acc >= _ND_HERO_SOLID_ACC
+        && weakest.acc < _ND_HERO_SECTION_PASS
+        && (acc - weakest.acc) >= _ND_HERO_SECTION_GAP) {
+        return {
+            kind: 'practice-section',
+            sectionName: weakest.name,
+            reason: `Your accuracy's strong — ${weakest.name} is the last rough patch.`,
+        };
+    }
+    return fallback;
+}
+
+// ── Results-card share image (Copy card / Save) ──────────────────────────
+// A shareable PNG of the end-of-song results, rendered in note_detect's own
+// skin (palette + display fonts read live off the overlay), NOT the host's.
+// Mirrors the robust host-checked fallback ladder used elsewhere in the
+// ecosystem: image→clipboard → download PNG → text.
+
+// Human label for an arrangement string (the "instrument / track" played).
+// getSongInfo().arrangement is a free-form chart label ('Lead', 'Bass',
+// 'rhythm', …) — title-case the leading word so it reads on the card.
+function _ndInstrumentLabel(arrangement) {
+    if (!arrangement) return '';
+    const s = String(arrangement).trim();
+    if (!s) return '';
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+// Same-origin album-art URL for a song filename. Mirrors the host's
+// quote(filename, safe='/') so nested DLC paths (a/b.sloppak) resolve, and
+// stays same-origin so the share canvas isn't tainted. '' when no filename.
+// Returns 404 for art-less songs — callers must handle the load failure.
+function _ndSongArtUrl(filename) {
+    if (!filename) return '';
+    return '/api/song/' + String(filename).split('/').map(encodeURIComponent).join('/') + '/art';
+}
+
+// Results "text glow" A/B setting (standalone key so the card reads it
+// directly). Off by default — the glow bled into the digits (readability).
+function _ndResultsGlowOn() {
+    try { return localStorage.getItem('slopsmith_notedetect_results_glow') === '1'; }
+    catch (e) { return false; }
+}
+
+// User-configured folder the Save button writes to ('' → server default =
+// the user's Pictures folder).
+function _ndSaveDir() {
+    try { return (localStorage.getItem('slopsmith_notedetect_save_dir') || '').trim(); }
+    catch (e) { return ''; }
+}
+
+// Auto-save a results card to disk after every (scored) song? Opt-in, default
+// OFF. The song-end summary reads this; settings.html writes the key.
+function _ndAutoSaveEnabled() {
+    try { return localStorage.getItem('slopsmith_notedetect_autosave_card') === '1'; }
+    catch (e) { return false; }
+}
+
+// Queue auto-advance delay (seconds) between a queued song's results card and
+// the next track starting. A plain manual number (the tester ask — presets
+// felt limiting): 0 = advance immediately, anything larger counts down
+// visibly on the card. Default 10 s; settings.html writes the key.
+function _ndQueueDelaySeconds() {
+    try {
+        const v = parseFloat(localStorage.getItem('slopsmith_notedetect_queue_delay'));
+        return (Number.isFinite(v) && v >= 0) ? v : 10;
+    } catch (e) { return 10; }
+}
+
+// Auto-drill threshold: jump into a drill loop after this many CONTIGUOUS missed
+// notes while playing (0 = off, the default). settings.html writes the key;
+// screen.js caches it at enable()/resetScoring and evaluates it on each miss.
+function _ndAutoDrillMissesSetting() {
+    try {
+        const v = parseInt(localStorage.getItem('slopsmith_notedetect_autodrill_misses'), 10);
+        return (Number.isFinite(v) && v > 0) ? v : 0;
+    } catch (e) { return 0; }
+}
+
+// Playlist-queue display toggles (both default ON; settings.html writes the
+// keys). "Show scores" off collapses a queued song's card to just the
+// Up-Next countdown — advance on the countdown alone; the set still logs
+// for the end-of-set summary. "Set summary" off skips the summary card
+// after the last song.
+function _ndQueueShowScores() {
+    try { return localStorage.getItem('slopsmith_notedetect_queue_show_scores') !== '0'; }
+    catch (e) { return true; }
+}
+
+function _ndQueueSetSummaryEnabled() {
+    try { return localStorage.getItem('slopsmith_notedetect_queue_set_summary') !== '0'; }
+    catch (e) { return true; }
+}
+
+// End-of-set score log (playlist "Play All"): one entry per naturally-
+// finished queued song — {pos, total, filename, title, artist, accuracy,
+// hits, misses} — consumed by the end-of-set summary card after the last
+// song. Module-level: one queue plays at a time.
+let _ndSetLog = [];
+
+// Pure append-or-restart: a fresh set (first entry, a different queue
+// length, or a position that doesn't advance the log) RESTARTS the log —
+// that's how a new "Play All" run is detected without a queue session id.
+// Positions may skip forward (a queued song with too few scored notes
+// never cards, so it never logs); they just have to advance.
+function _ndSetLogAppend(log, entry) {
+    if (!entry || !Number.isFinite(entry.pos)) return log;
+    const last = log.length ? log[log.length - 1] : null;
+    if (!last || entry.total !== last.total || entry.pos <= last.pos) return [entry];
+    // A replay of the just-logged song re-fires the natural-end log — Retry /
+    // Practice on the FINAL queued card infers pos = prev.pos + 1 (no peekNext
+    // to anchor it), which would otherwise append a phantom entry and inflate
+    // the set. Same file as the last logged song within a set → never re-count.
+    // (Checked only in the append branch, so a genuine new run whose first song
+    // equals the previous set's last song still restarts above.)
+    if (entry.filename && entry.filename === last.filename) return log;
+    return log.concat([entry]);
+}
+
+function _ndSetLogAverage(log) {
+    if (!log || !log.length) return 0;
+    return Math.round(log.reduce((s, e) => s + (e.accuracy || 0), 0) / log.length);
+}
+
+// Personal-best store for the "beat your best" delta — one localStorage map
+// keyed by song+arrangement, holding the field-wise best run seen. Always on
+// (no setting); the value only ever rises, and it's the user's own private
+// trajectory data.
+const _ND_SONG_BEST_KEY = 'slopsmith_notedetect_song_best';
+const _ND_SONG_BEST_MAX = 600;   // cap entries so the map can't grow unbounded
+function _ndSongBestId(filename, arrangementIndex) {
+    return String(filename || '') + '#'
+        + (Number.isFinite(arrangementIndex) ? arrangementIndex : '');
+}
+function _ndReadSongBest(id) {
+    try {
+        const raw = localStorage.getItem(_ND_SONG_BEST_KEY);
+        if (!raw) return null;
+        const map = JSON.parse(raw);
+        return (map && map[id]) ? map[id] : null;
+    } catch (e) { return null; }
+}
+function _ndWriteSongBest(id, run) {
+    try {
+        let map = {};
+        const raw = localStorage.getItem(_ND_SONG_BEST_KEY);
+        if (raw) { try { map = JSON.parse(raw) || {}; } catch (e) { map = {}; } }
+        const prev = map[id] || null;
+        const max = (k, scale) => Math.max(
+            Math.round((Number(run[k]) || 0) * (scale || 1)) / (scale || 1),
+            prev ? (Number(prev[k]) || 0) : 0);
+        map[id] = {
+            accuracy: max('accuracy'),
+            score: max('score'),
+            bestStreak: max('bestStreak'),
+            ts: Date.now(),
+        };
+        // Bound the map: past the cap, evict the least-recently-updated entries
+        // so the blob can't grow without limit (and trip quota, which would then
+        // silently stop recording every song's best).
+        const keys = Object.keys(map);
+        if (keys.length > _ND_SONG_BEST_MAX) {
+            keys.sort((a, b) => (Number(map[a].ts) || 0) - (Number(map[b].ts) || 0));
+            for (const k of keys.slice(0, keys.length - _ND_SONG_BEST_MAX)) delete map[k];
+        }
+        localStorage.setItem(_ND_SONG_BEST_KEY, JSON.stringify(map));
+    } catch (e) { /* non-fatal — best-tracking is cosmetic */ }
+}
+
+// Transient skin-themed toast (used for "Saved to …"). Self-removing.
+function _ndToast(message, ms) {
+    if (typeof document === 'undefined' || !document.body) return;
+    try {
+        const t = document.createElement('div');
+        t.className = 'nd-toast';
+        try { t.setAttribute('data-nd-skin', _ndLoadSkin()); } catch (e) {}
+        t.textContent = String(message == null ? '' : message);
+        document.body.appendChild(t);
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => { try { t.classList.add('nd-toast-in'); } catch (e) {} });
+        } else { t.classList.add('nd-toast-in'); }
+        setTimeout(() => {
+            try { t.classList.remove('nd-toast-in'); } catch (e) {}
+            setTimeout(() => { try { t.remove(); } catch (e) {} }, 400);
+        }, ms || 6000);
+    } catch (e) {}
+}
+
+// Clipboard text fallback (when image copy + download both fail).
+function _ndShareCardText(data) {
+    const d = data || {};
+    const what = d.title || 'My run';
+    const inst = d.instrument ? ` (${d.instrument})` : '';
+    const tail = [`${d.accuracy}%`, `${d.score} pts`];
+    if (d.fullCombo) tail.push('Full Combo');
+    return `fee[dB]ack — ${what}${inst}\n${tail.join(' · ')}`;
+}
+
+// Download filename — slugged from the song title.
+function _ndShareCardFilename(data) {
+    const d = data || {};
+    const base = String(d.title || 'score-card')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || 'score-card';
+    return `feedback-${base}.png`;
+}
+
+// Auto-save filename: "Artist - Title - YYYY-MM-DD HHMM.png" so a folder of
+// cards sorts by song and every take is kept (the server never overwrites an
+// auto-saved card — it appends a counter on a clash). Artist is omitted when
+// unknown. The server sanitises the name (spaces survive) and de-dupes.
+function _ndAutoSaveFilename(data) {
+    const d = data || {};
+    const now = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const stamp = now.getFullYear() + '-' + p2(now.getMonth() + 1) + '-' + p2(now.getDate())
+        + ' ' + p2(now.getHours()) + p2(now.getMinutes());
+    // Turn any path separators into hyphens up front so the server's basename
+    // guard doesn't drop the part before a slash (e.g. artist "AC/DC").
+    const clean = (s) => String(s == null ? '' : s).replace(/[\\/]/g, '-').trim();
+    const title = clean(d.title) || 'Song';
+    const artist = clean(d.artist);
+    return (artist ? artist + ' - ' + title : title) + ' - ' + stamp + '.png';
+}
+
+// Render the results into a 1200×630 canvas using the live skin. Returns the
+// canvas, or null when canvas/2d isn't available (vm sandbox / old host).
+async function _ndRenderShareCard(data, overlayEl) {
+    const d = data || {};
+    if (typeof document === 'undefined' || !document.createElement) return null;
+    const cv = document.createElement('canvas');
+    cv.width = 1200; cv.height = 630;
+    const ctx = cv.getContext && cv.getContext('2d');
+    if (!ctx) return null;
+    // The bundled display fonts (Orbitron / Rajdhani / Russo One / Black Ops
+    // One) are document-loaded by the stylesheet; wait so the canvas text
+    // matches the on-screen card instead of falling back to a system font.
+    try { if (document.fonts && document.fonts.ready) await document.fonts.ready; } catch (e) {}
+
+    // Album art (optional) — same-origin so toBlob() stays untainted. Resolves
+    // null on a 404 (art-less song) or any load error; the card just omits it.
+    let artImg = null;
+    if (d.artUrl) {
+        try {
+            artImg = await new Promise((res) => {
+                const im = new Image();
+                im.onload = () => res(im.naturalWidth ? im : null);
+                im.onerror = () => res(null);
+                im.src = d.artUrl;
+            });
+        } catch (e) { artImg = null; }
+    }
+
+    // Resolve the active skin's palette + fonts off the overlay's computed
+    // style (it carries data-nd-skin), with the neon defaults as fallback.
+    const cssVar = (name, fallback) => {
+        try {
+            if (overlayEl && typeof getComputedStyle === 'function') {
+                const v = getComputedStyle(overlayEl).getPropertyValue(name).trim();
+                if (v) return v;
+            }
+        } catch (e) {}
+        return fallback;
+    };
+    const accent  = cssVar('--nd-accent',  '#00f0ff');
+    const accent2 = cssVar('--nd-accent2', '#ff2ec4');
+    const hit     = cssVar('--nd-hit',     '#00ff88');
+    const miss    = cssVar('--nd-miss',    '#ff4444');
+    const text    = cssVar('--nd-text',    '#e8f6ff');
+    const dim     = cssVar('--nd-dim',     '#7c93a8');
+    const warn    = cssVar('--nd-warn',    '#ffcc00');
+    const bg      = cssVar('--nd-bg',      'rgba(6,10,24,0.82)');
+    const fDisp   = cssVar('--nd-font-display', "'Orbitron', sans-serif");
+
+    const W = 1200, H = 630, P = 72;
+    const font = (px, stack, weight) => { ctx.font = `${weight || 700} ${px}px ${stack}`; };
+    const fit = (s, maxW) => {
+        s = String(s == null ? '' : s);
+        if (ctx.measureText(s).width <= maxW) return s;
+        let t = s;
+        while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+        return t + '…';
+    };
+    const spaced = (px) => { try { ctx.letterSpacing = px + 'px'; } catch (e) {} };
+
+    // Opaque base first (--nd-bg can be translucent → no see-through PNG).
+    ctx.fillStyle = '#0a0e1a'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = accent; ctx.fillRect(0, 0, W, 6);                 // accent spine
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 1;
+    ctx.strokeRect(28.5, 28.5, W - 57, H - 57);                       // hairline frame
+    ctx.textBaseline = 'alphabetic';
+
+    // Optional text glow (A/B setting) — off by default for legibility.
+    const glow = _ndResultsGlowOn();
+    const glowSet = (color) => { if (glow) { ctx.shadowColor = color; ctx.shadowBlur = 16; } };
+    const glowClear = () => { ctx.shadowBlur = 0; ctx.shadowColor = 'transparent'; };
+
+    // Album art (top-right) — same-origin, cover-fit, accent-framed.
+    const A = 190, artX = W - P - A, artY = 64, artR = 14;
+    if (artImg) {
+        ctx.save();
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(artX, artY, A, A, artR); else ctx.rect(artX, artY, A, A);
+        ctx.closePath(); ctx.clip();
+        const iw = artImg.naturalWidth, ih = artImg.naturalHeight;
+        const s = Math.max(A / iw, A / ih), dw = iw * s, dh = ih * s;
+        ctx.drawImage(artImg, artX + (A - dw) / 2, artY + (A - dh) / 2, dw, dh);
+        ctx.restore();
+        ctx.strokeStyle = accent; ctx.lineWidth = 2;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(artX + 1, artY + 1, A - 2, A - 2, artR); else ctx.rect(artX + 1, artY + 1, A - 2, A - 2);
+        ctx.stroke();
+    }
+    const leftMaxW = (artImg ? artX - 28 : W - P) - P;
+
+    // Eyebrow + hero title + sub (top-left). eyebrow/hero are overridable so
+    // another plugin can drive the same card with its own labels.
+    spaced(6); ctx.fillStyle = dim; font(20, fDisp, 700);
+    ctx.fillText(String(d.eyebrow || 'SONG COMPLETE').toUpperCase(), P, 92); spaced(0);
+    let heroSize = 64; font(heroSize, fDisp, 800);
+    const heroText = d.hero || d.title || 'Song Complete';
+    if (ctx.measureText(heroText).width > leftMaxW) { heroSize = 48; font(heroSize, fDisp, 800); }
+    glowSet(text); ctx.fillStyle = text; ctx.fillText(fit(heroText, leftMaxW), P, 156); glowClear();
+    const sub = [d.artist, d.instrument].filter(Boolean).join('   ·   ');
+    if (sub) { spaced(2); ctx.fillStyle = dim; font(24, fDisp, 500); ctx.fillText(fit(sub.toUpperCase(), leftMaxW), P, 196); spaced(0); }
+
+    // Full-combo badge — right-aligned under the art (top-right with no art).
+    if (d.fullCombo) {
+        spaced(4); glowSet(hit); ctx.fillStyle = hit; font(22, fDisp, 700);
+        const fcW = ctx.measureText('★ FULL COMBO').width + 4 * 11;
+        ctx.fillText('★ FULL COMBO', W - P - fcW, artImg ? artY + A + 36 : 150);
+        glowClear(); spaced(0);
+    }
+
+    // Per-section accuracy — a vertical list of % meters (name · bar · %).
+    // Colour bands stay positive: green / cyan / amber, never a failure red.
+    const secs = Array.isArray(d.sections) ? d.sections.slice(0, 5) : [];
+    if (secs.length) {
+        spaced(3); ctx.fillStyle = dim; font(15, fDisp, 600);
+        ctx.fillText('SECTIONS', P, 252); spaced(0);
+        const barX = P + 160, barW = 320, rowH = 36;
+        let y = 292;
+        for (const sec of secs) {
+            const acc = Math.max(0, Math.min(100, Math.round(sec.acc)));
+            const barColor = acc >= 90 ? hit : warn;   // green only at 90%+, else amber
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = text; font(18, fDisp, 600);
+            ctx.fillText(fit(sec.name, 140), P, y);
+            ctx.fillStyle = 'rgba(255,255,255,0.10)';      // track
+            if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(barX, y - 7, barW, 14, 7); ctx.fill(); }
+            else ctx.fillRect(barX, y - 7, barW, 14);
+            ctx.fillStyle = barColor;                       // fill
+            const fw = Math.max(8, barW * acc / 100);
+            if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(barX, y - 7, fw, 14, 7); ctx.fill(); }
+            else ctx.fillRect(barX, y - 7, fw, 14);
+            glowSet(barColor); ctx.fillStyle = barColor; font(18, fDisp, 700);
+            ctx.fillText(acc + '%', barX + barW + 16, y); glowClear();
+            y += rowH;
+        }
+        ctx.textBaseline = 'alphabetic';
+    } else {
+        // No section data (GP imports / section-less charts): fill the middle
+        // with an accuracy hero so the card doesn't read as half-empty. Same
+        // positive colour band as the section bars (green ≥90%, else amber).
+        const accPct = Math.max(0, Math.min(100, Math.round(Number(d.accuracy) || 0)));
+        const heroColor = accPct >= 90 ? hit : warn;
+        const hitsTotal = (d.hits || 0) + (d.misses || 0);
+        spaced(3); ctx.fillStyle = dim; font(15, fDisp, 600);
+        ctx.fillText('ACCURACY', P, 252); spaced(0);
+        glowSet(heroColor); ctx.fillStyle = text; font(116, fDisp, 800);
+        ctx.fillText(accPct + '%', P, 372); glowClear();
+        spaced(2); ctx.fillStyle = dim; font(20, fDisp, 600);
+        ctx.fillText((d.hits || 0) + ' / ' + hitsTotal + ' NOTES HIT', P, 410); spaced(0);
+        const mX = P, mW = W - P * 2, mY = 446, mH = 18;
+        ctx.fillStyle = 'rgba(255,255,255,0.10)';                       // track
+        if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(mX, mY, mW, mH, mH / 2); ctx.fill(); }
+        else ctx.fillRect(mX, mY, mW, mH);
+        ctx.fillStyle = heroColor;                                      // fill
+        const mFw = Math.max(mH, mW * accPct / 100);
+        if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(mX, mY, mFw, mH, mH / 2); ctx.fill(); }
+        else ctx.fillRect(mX, mY, mFw, mH);
+    }
+
+    // Stat strip across the bottom — note counts as fractions of judged total.
+    // A consumer may override the whole strip via d.stats [{label,value,color?}].
+    const total = (d.hits || 0) + (d.misses || 0);
+    const stats = (Array.isArray(d.stats) && d.stats.length) ? d.stats.slice(0, 6) : [
+        { label: 'ACCURACY',    value: d.accuracy + '%',          color: text },
+        { label: 'SCORE',       value: String(d.score),           color: accent },
+        { label: 'HITS',        value: d.hits + '/' + total,      color: hit },
+        { label: (d.extraLabel || 'Top Section').toUpperCase(), value: d.extraValue || '—', color: accent },
+        { label: 'BEST STREAK', value: String(d.bestStreak),      color: text },
+        { label: 'MAX MULT',    value: '×' + d.maxMultiplier,     color: accent2 },
+    ];
+    const colW = (W - P * 2) / stats.length;
+    const sy = 520;
+    stats.forEach((st, i) => {
+        const x = P + colW * i;
+        const col = st.color || text;
+        spaced(2); ctx.fillStyle = dim; font(15, fDisp, 600);
+        ctx.fillText(String(st.label || '').toUpperCase(), x, sy); spaced(0);
+        // Auto-shrink the value font so wide values (3-digit hit counts like
+        // "280/388", a long section name) fit the column instead of being
+        // ellipsised to "280/3…"; short values keep the full 36px.
+        const valStr = String(st.value == null ? '' : st.value);
+        const valMaxW = colW - 14;
+        let valPx = 36;
+        font(valPx, fDisp, 700);
+        while (valPx > 22 && ctx.measureText(valStr).width > valMaxW) { valPx -= 2; font(valPx, fDisp, 700); }
+        glowSet(col); ctx.fillStyle = col;
+        ctx.fillText(fit(valStr, valMaxW), x, sy + 46); glowClear();
+    });
+
+    // Footer brand (overridable for a consuming plugin).
+    spaced(2); ctx.fillStyle = dim; font(16, fDisp, 500);
+    ctx.fillText(String(d.brand || 'FEE[dB]ACK · NOTE DETECTION'), P, H - 26); spaced(0);
+    return cv;
+}
+
+// Copy/download with the host-checked fallback ladder: image→clipboard (kept
+// a live Promise so the click activation survives) → download PNG → text.
+// Returns 'copied' | 'saved' | 'copied-text' | 'failed'.
+async function _ndShareCardAction(data, action, overlayEl) {
+    const cv = await _ndRenderShareCard(data, overlayEl);
+    if (!cv || !cv.toBlob) {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(_ndShareCardText(data)); return 'copied-text';
+            }
+        } catch (e) {}
+        return 'failed';
+    }
+    const toBlob = () => new Promise((r) => cv.toBlob(r, 'image/png'));
+    const download = async () => {
+        const b = await toBlob(); if (!b) return false;
+        const url = URL.createObjectURL(b);
+        const a = document.createElement('a');
+        a.href = url; a.download = _ndShareCardFilename(data);
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 4000);
+        return true;
+    };
+    if (action === 'download') {
+        try { if (await download()) return 'saved'; } catch (e) {}
+    } else {
+        try {
+            if (navigator.clipboard && window.ClipboardItem && window.isSecureContext) {
+                await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': toBlob() })]);
+                return 'copied';
+            }
+        } catch (e) {}
+        try { if (await download()) return 'saved'; } catch (e) {}
+    }
+    try { await navigator.clipboard.writeText(_ndShareCardText(data)); return 'copied-text'; } catch (e) {}
+    return 'failed';
+}
+
+// Save the rendered card to disk. Preferred path: POST the PNG to the plugin
+// backend, which writes it to the user's configured folder (default: their
+// Pictures folder) and returns the absolute path. Falls back to a normal
+// browser download if the backend route isn't reachable. Returns
+// { ok, path?, dir?, filename?, fallback? }.
+async function _ndSaveCard(data, overlayEl, opts) {
+    const auto = !!(opts && opts.auto);
+    const cv = await _ndRenderShareCard(data, overlayEl);
+    if (!cv || !cv.toBlob) return { ok: false };
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+    if (!blob) return { ok: false };
+    const name = auto ? _ndAutoSaveFilename(data) : _ndShareCardFilename(data);
+    const dir = _ndSaveDir();
+    try {
+        const qs = '?name=' + encodeURIComponent(name)
+            + (dir ? '&dir=' + encodeURIComponent(dir) : '')
+            + (auto ? '&auto=1' : '');
+        const resp = await fetch('/api/plugins/note_detect/save-card' + qs, {
+            method: 'POST', headers: { 'Content-Type': 'image/png' }, body: blob,
+        });
+        if (resp && resp.ok) {
+            const j = await resp.json().catch(() => null);
+            if (j && j.ok) return { ok: true, path: j.path, dir: j.dir, filename: j.filename };
+        }
+    } catch (e) { /* fall through */ }
+    // Auto-save is silent: never spew a browser download per song when the
+    // server route is unavailable — just report failure. The manual Save button
+    // keeps the download fallback below.
+    if (auto) return { ok: false };
+    // Fallback: browser download (server route unavailable).
+    try {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 4000);
+        return { ok: true, fallback: true, filename: name };
+    } catch (e) {}
+    return { ok: false };
+}
+
+// Click handler for Copy card / Save — gives transient in-button feedback,
+// plus a 6 s "Saved to …" toast on the Save path.
+async function _ndShareCardClick(btn, action, data, overlayEl) {
+    if (!btn) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    if (action === 'download') {
+        btn.textContent = 'Saving…';
+        let res = { ok: false };
+        try { res = await _ndSaveCard(data, overlayEl); } catch (e) {}
+        if (res.ok && !res.fallback) {
+            btn.textContent = 'Saved ✓';
+            _ndToast('Saved to ' + (res.dir || res.path || 'disk'), 6000);
+        } else if (res.ok && res.fallback) {
+            btn.textContent = 'Saved ✓';
+            _ndToast('Saved ' + (res.filename || 'card') + ' to your browser downloads', 6000);
+        } else {
+            btn.textContent = 'Couldn’t save';
+        }
+        setTimeout(() => { if (btn.isConnected) { btn.textContent = orig; btn.disabled = false; } }, 1600);
+        return;
+    }
+    let res = 'failed';
+    try { res = await _ndShareCardAction(data, 'copy', overlayEl); } catch (e) {}
+    btn.textContent = res === 'copied' ? 'Copied ✓'
+        : res === 'saved' ? 'Saved ✓'
+        : res === 'copied-text' ? 'Copied text ✓'
+        : 'Couldn’t copy';
+    setTimeout(() => { if (btn.isConnected) { btn.textContent = orig; btn.disabled = false; } }, 1600);
+}
+
+// A HIT is binary — a note 95 ms late still lands inside a 150 ms window and
+// counts identical to a dead-on hit, which inflates scores and produces false
+// "you passed" verdicts. `clean` is the tighter grade the coach keys off of to
+// surface "technically hit but loose" spots WITHOUT reclassifying them as
+// misses (which would resurrect the bass low-string false-misses the wide
+// windows were widened to avoid). The clean thresholds are always <= the hit
+// thresholds (clamped on load), so the clean band lives strictly inside the hit
+// window. `looseReason` names the offending axis so the coach can label the
+// drill (tight timing vs intonation).
+function _ndGradeClean(hit, timingError, pitchError, cleanTimingMs, cleanPitchCents) {
+    if (!hit) return { clean: false, looseReason: null };
+    const tLoose = Number.isFinite(timingError) && Number.isFinite(cleanTimingMs)
+        && Math.abs(timingError) > cleanTimingMs;
+    const pLoose = Number.isFinite(pitchError) && Number.isFinite(cleanPitchCents)
+        && Math.abs(pitchError) > cleanPitchCents;
+    if (!tLoose && !pLoose) return { clean: true, looseReason: null };
+    return { clean: false, looseReason: (tLoose && pLoose) ? 'both' : (tLoose ? 'timing' : 'pitch') };
+}
+
 function _ndMakeJudgment(opts) {
     const o = opts || {};
     const matched = !!o.matched;
@@ -671,12 +1345,29 @@ function _ndMakeJudgment(opts) {
     const hit = isChord
         ? (matched && timingState === 'OK')
         : (timingState === 'OK' && (pitchState === 'OK' || pitchState === null));
+    // Tighter quality grade inside the hit window — defaults to the hit
+    // thresholds (so a caller that doesn't pass clean thresholds sees every
+    // hit as clean → no behaviour change). Real call sites pass the stricter
+    // clean thresholds. Pitch grade is skipped for chords (pitchError is a
+    // single-string sample there; the chord scorer already gated the hit).
+    const cleanTimingMs = Number.isFinite(o.cleanTimingThresholdMs) ? o.cleanTimingThresholdMs : timingThresholdMs;
+    const cleanPitchCents = Number.isFinite(o.cleanPitchThresholdCents) ? o.cleanPitchThresholdCents : pitchThresholdCents;
+    // Skip the clean *pitch* sub-grade when the pitch band was intentionally
+    // widened (bend / slide / harmonic — caller passed a widened
+    // pitchThresholdCents). The pitch is off-chart on purpose, so flagging it
+    // looseReason:'pitch' would be telemetry noise. Mirrors the chord skip
+    // (null pitchError). Clean *timing* still applies.
+    const skipCleanPitch = isChord || !!o.pitchWindowWidened;
+    const { clean, looseReason } = _ndGradeClean(
+        hit, timingError, skipCleanPitch ? null : pitchError, cleanTimingMs, cleanPitchCents);
     return {
         chartNote: o.chartNote || o.note || null,
         note: o.note || null,
         notes: o.notes || null,
         chord: !!o.chord,
         hit,
+        clean,
+        looseReason,
         timingState,
         timingError,
         pitchState,
@@ -1156,6 +1847,107 @@ function _ndTotalEnergy(magnitudes) {
     return total;
 }
 
+// ── Drill conductor (speed/goal orchestrator) constants + pure helpers ────
+// Ported from slopsmith note_detect 1.39.1. Defaults recovered from the prior
+// deliberate-practice loop: drill slow, step the speed up only when an
+// iteration clears the accuracy goal, graduate at full speed.
+const _ND_DRILL_LEAD_IN_SEC = 5.0;            // audible pre-roll before the judged window — enough runway to find the groove before the drilled notes (RS-style). A beat-locked click runs across the whole loop, lead-in included.
+const _ND_DRILL_FIRST_NOTE_RUNWAY_SEC = 1.0;  // min reaction time before the first scored note
+const _ND_DRILL_DEFAULT_GOAL = 0.85;          // iteration accuracy (0..1) needed to step up a rung
+const _ND_DRILL_DEFAULT_LADDER = [0.8, 0.9, 1.0];  // playback-speed rungs, slow → full (0.8 floor: slower time-stretches sound distorted)
+const _ND_DRILL_FULLSPEED_REPS = 3;           // consecutive full-speed clears required to graduate — the user often doesn't KNOW the hotspot until the drill, so reinforce it a few times at tempo before returning to the song instead of bailing on the first clean pass
+
+// Pure goal-gate decision for one finished drill iteration. Given the
+// iteration's accuracy `score` (0..1), the `goal` (0..1), the current
+// ladder `rung`, and the ladder `length`, decide whether to hold at this
+// speed, step up a rung, or graduate. No DOM/audio — unit-testable; the
+// conductor's _drillConductorOnWrap applies the result.
+//   - miss the goal                       → { action: 'hold',        nextRung: rung }
+//   - clear it below full speed           → { action: 'advance',     nextRung: rung+1 }
+//   - clear it at the top, more reps to go → { action: 'consolidate', nextRung: rung }
+//   - clear it at the top for the Nth time → { action: 'graduate',    nextRung: rung }
+// `topClears` = full-speed clears banked so far; `reps` = clears required to
+// graduate (1 = old behaviour: graduate on the first full-speed clear).
+function _ndDrillRampDecision(score, goal, rung, ladderLength, topClears = 0, reps = 1) {
+    const cleared = Number.isFinite(score) && Number.isFinite(goal) && score >= goal;
+    if (!cleared) return { action: 'hold', nextRung: rung };
+    const atTop = rung >= ladderLength - 1;
+    if (atTop) {
+        // Stay on the drill and reinforce at full speed before returning to the
+        // song — graduate only once enough full-speed reps are banked.
+        if (topClears + 1 >= Math.max(1, reps)) return { action: 'graduate', nextRung: rung };
+        return { action: 'consolidate', nextRung: rung };
+    }
+    return { action: 'advance', nextRung: rung + 1 };
+}
+
+// Score one drill pass: fraction of the CHARTED notes in the judge window the
+// player actually hit. Denominator is what the chart asks for, NOT just the
+// notes the detector heard — otherwise a pass where you played little or
+// nothing collapses to 0/0 and reads as "no attempt" (or a couple of stray
+// hits read as 100%), which let an untouched loop climb the ladder. Returns
+// null when nothing is charted (chart still loading / rest-only window) so the
+// caller skips without scoring. Pure → node-testable.
+function _ndDrillPassScore(hits, charted) {
+    if (!Number.isFinite(charted) || charted <= 0) return null;
+    return Math.max(0, Number(hits) || 0) / charted;
+}
+
+// Auto-drill trigger. While learning a song there's no usable per-note feedback
+// mid-play, and waiting for the post-play summary costs a whole run — so instead
+// jump straight into a drill loop the moment the player fluffs a RUN of notes.
+// Returns true when the contiguous-miss streak has reached the (configurable)
+// threshold and a fresh drill may start. Pure → node-testable.
+function _ndAutoDrillShouldTrigger(missStreak, threshold, drilling, playing) {
+    return threshold > 0 && !drilling && !!playing && missStreak >= threshold;
+}
+
+// The loop range for an auto-triggered drill: the chart-time span of the missed
+// run, widened to a floor so the conductor's min-length + lead-in guards accept
+// it (a tight cluster of fast notes can span < 0.5 s). Pure → node-testable.
+function _ndAutoDrillRange(firstMissT, lastMissT, minSpanSec = 1.5) {
+    const start = Math.max(0, Number(firstMissT));
+    const rawEnd = Number(lastMissT);
+    const end = Math.max(Number.isFinite(rawEnd) ? rawEnd : start, start + minSpanSec);
+    return { start, end };
+}
+
+// Describe HOW a missed note failed, from its judgment. Pure → testable.
+// `how` is a short category (for colour-coding); `detail` is the human
+// phrase shown per note in the drill HUD.
+function _ndDescribeMiss(j) {
+    if (!j) return { how: 'missed', detail: 'no note' };
+    // Open string rang in place of the charted fretted note — a real play
+    // error (failed to fret/mute), distinct from "played nothing". Checked
+    // before the detected-pitch branches: the fretted note itself wasn't
+    // detected (detectedMidi is null), but the open string sounded.
+    if (j.muteFail) return { how: 'mute', detail: 'open string rang — fret/mute fail' };
+    const dm = j.detectedMidi;
+    if (dm == null || !Number.isFinite(dm)) return { how: 'missed', detail: 'not played / not detected' };
+    if (j.timingState === 'LATE') return { how: 'late', detail: Number.isFinite(j.timingError) ? `${Math.round(Math.abs(j.timingError))}ms late` : 'late' };
+    if (j.timingState === 'EARLY') return { how: 'early', detail: Number.isFinite(j.timingError) ? `${Math.round(Math.abs(j.timingError))}ms early` : 'early' };
+    if (j.pitchState === 'SHARP') return { how: 'sharp', detail: Number.isFinite(j.pitchError) ? `${Math.round(Math.abs(j.pitchError))}¢ sharp` : 'sharp' };
+    if (j.pitchState === 'FLAT') return { how: 'flat', detail: Number.isFinite(j.pitchError) ? `${Math.round(Math.abs(j.pitchError))}¢ flat` : 'flat' };
+    return { how: 'wrong', detail: 'wrong note' };
+}
+
+// Collect missed notes inside a drill's judge window from a flat list of
+// judgments (noteResults values), tagged with where (string/fret) + how,
+// sorted by chart time. Pure → testable; the conductor renders the result.
+function _ndSummarizeWindowMisses(judgments, startSec, endSec) {
+    const out = [];
+    for (const j of (judgments || [])) {
+        if (!j || j.hit) continue;
+        const t = Number.isFinite(j.noteTime) ? j.noteTime : null;
+        if (t == null || t < startSec || t > endSec) continue;
+        const note = j.note || j.chartNote || {};
+        const d = _ndDescribeMiss(j);
+        out.push({ s: note.s, f: note.f, t, how: d.how, detail: d.detail });
+    }
+    out.sort((a, b) => a.t - b.t);
+    return out;
+}
+
 // Check whether a specific string+fret is audible in the current audio frame.
 //
 // Returns { hit: bool, bandEnergy: float, centsDiff: float|null, centsError: float|null }
@@ -1187,8 +1979,23 @@ function _ndConstraintCheckString(
     const { magnitudes, binHz } = precomputedSpectrum || _ndFftMagnitude(buffer, sampleRate);
     const [loHz, hiHz] = _ndStringBandHz(stringIdx, arrangement, stringCount, offsets, capo);
 
+    const expectedMidi = _ndMidiFromStringFret(stringIdx, fret, arrangement, stringCount, offsets, capo);
+    const expectedHz = 440 * Math.pow(2, (expectedMidi - 69) / 12);
+
     const bandEnergy = _ndBandEnergy(magnitudes, binHz, loHz, hiHz, precomputedTotalEnergy);
-    if (bandEnergy < energyThreshold) {
+    const energyOk = bandEnergy >= energyThreshold;
+
+    // Low-energy comb rescue eligibility: a sub-3% band can still be a real low
+    // note whose fundamental was diluted by distortion/palm-mute (see
+    // _ND_LOW_ENERGY_RESCUE_FLOOR). Only a low expected pitch, with pitch
+    // checking on and the band above the silence floor, gets a second look —
+    // the harmonic-comb confirmation happens on the pitch path below. Everything
+    // else concedes on energy exactly as before.
+    const combRescueEligible = pitchCheckCents > 0
+        && expectedHz <= _ND_HARMONIC_FALLBACK_MAX_HZ
+        && bandEnergy >= _ND_LOW_ENERGY_RESCUE_FLOOR;
+
+    if (!energyOk && !combRescueEligible) {
         return { hit: false, bandEnergy, centsDiff: null, centsError: null };
     }
 
@@ -1210,13 +2017,130 @@ function _ndConstraintCheckString(
         : 0;
     const detectedHz = (peakBin + delta) * binHz;
 
-    const expectedMidi = _ndMidiFromStringFret(stringIdx, fret, arrangement, stringCount, offsets, capo);
-    const expectedHz = 440 * Math.pow(2, (expectedMidi - 69) / 12);
     const rawCentsError = 1200 * Math.log2(detectedHz / expectedHz);
     const centsError = _ndFoldOctaveCents(rawCentsError);
     const centsDiff = Math.abs(centsError);
 
-    return { hit: centsDiff <= pitchCheckCents, bandEnergy, centsDiff, centsError };
+    // A clean pitch hit needs the energy gate too. Below the gate (a
+    // rescue-eligible low note) only the harmonic comb can grant the hit — a
+    // coincidentally on-pitch dominant bin in a sub-threshold band is exactly
+    // the bleed the comb is there to reject.
+    let hit = energyOk && centsDiff <= pitchCheckCents;
+    // Harmonic-comb rescue for the low blind spot. Confirms the EXPECTED note
+    // directly by its harmonic comb, catching two failure modes for low notes
+    // (≤140Hz, so never guitar mid/high):
+    //   • pitch-check fail with energy present — the single-peak read above
+    //     grabbed a bleed/neighbour (an open string or the octave ringing under
+    //     the fretted note), common on bass DI; and
+    //   • energy-gate fail — a low power chord near the nut (E5/A5/B5) under
+    //     distortion or palm-muting whose fundamental band fell below 3%
+    //     (combRescueEligible let it reach here). This is the guitar case the
+    //     tester reported; the comment used to claim this "never fires for
+    //     guitar" — it does now, by design.
+    // Purely additive (only ever turns a miss into a hit) and the strict comb
+    // (≥3 ratio-locked local-max peaks) is what keeps bleed from being credited.
+    // NB the per-frame level/diagnostic recording this branch feeds (processFrame
+    // level history, _wasSilentAtNote, _ndStrikeLevelContext) is diagnostics-only
+    // and never affects hit/miss/score. See _ND_HARMONIC_FALLBACK_*.
+    if (!hit && expectedHz <= _ND_HARMONIC_FALLBACK_MAX_HZ
+        && _ndHarmonicCoherenceLow(magnitudes, binHz, expectedHz, peakVal)) {
+        hit = true;
+    }
+    return { hit, bandEnergy, centsDiff, centsError };
+}
+
+// Count how many of the expected note's harmonics (k·f0 for the configured
+// ratios) appear as a genuine LOCAL-MAXIMUM spectral peak whose magnitude is at
+// least _ND_HARMONIC_FALLBACK_PEAK_FRAC of the band's peak, within
+// ±_ND_HARMONIC_FALLBACK_HALF_CENTS of the ideal harmonic frequency; accept the
+// note when at least _ND_HARMONIC_FALLBACK_MIN_HARMONICS line up. Keying on the
+// upper harmonics (well-resolved at higher Hz) and requiring ratio-locked
+// peaks is what separates a genuinely-ringing low note from open-string bleed
+// or a coincidental neighbour — see the note on _ND_HARMONIC_FALLBACK_MAX_HZ.
+function _ndHarmonicCoherenceLow(magnitudes, binHz, expectedHz, bandPeakMag) {
+    return _ndHarmonicCombCount(magnitudes, binHz, expectedHz, bandPeakMag) >= _ND_HARMONIC_FALLBACK_MIN_HARMONICS;
+}
+
+// How many of `expectedHz`'s harmonics (ratios 1..5) appear as a genuine
+// local-maximum peak ≥ _ND_HARMONIC_FALLBACK_PEAK_FRAC of bandPeakMag, within
+// ±_ND_HARMONIC_FALLBACK_HALF_CENTS of the ideal harmonic frequency.
+function _ndHarmonicCombCount(magnitudes, binHz, expectedHz, bandPeakMag) {
+    if (!(bandPeakMag > 0) || !(expectedHz > 0) || !(binHz > 0)) return 0;
+    const widen = Math.pow(2, _ND_HARMONIC_FALLBACK_HALF_CENTS / 1200);
+    const floor = _ND_HARMONIC_FALLBACK_PEAK_FRAC * bandPeakMag;
+    const nBins = magnitudes.length;
+    let coherent = 0;
+    for (const k of _ND_HARMONIC_FALLBACK_RATIOS) {
+        const f = expectedHz * k;
+        const lo = Math.max(1, Math.floor((f / widen) / binHz));
+        const hi = Math.min(nBins - 2, Math.ceil((f * widen) / binHz));
+        let bestBin = -1;
+        let bestVal = -Infinity;
+        for (let b = lo; b <= hi; b++) {
+            if (magnitudes[b] > bestVal) { bestVal = magnitudes[b]; bestBin = b; }
+        }
+        if (bestBin < 0 || bestVal < floor) continue;
+        // Require a true local maximum — a bleed/neighbour harmonic leaking into
+        // the window is a shoulder, not a peak.
+        if (magnitudes[bestBin] >= magnitudes[bestBin - 1] && magnitudes[bestBin] >= magnitudes[bestBin + 1]) {
+            coherent++;
+        }
+    }
+    return coherent;
+}
+
+// Mute-fail check for a conceded miss: did the OPEN string ring in place of the
+// charted FRETTED note? (You fingered the wrong fret or failed to fret/mute, so
+// the open string sounded instead.) A genuinely valid reason to miss — distinct
+// from "played nothing" (no comb anywhere) and "detector dropped a note you
+// played" (the fretted comb IS present). Returns true only for a fretted note
+// whose open-string comb is clearly present AND stronger than the fretted comb.
+function _ndDetectMuteFail(magnitudes, binHz, expectedHz, openHz, bandPeakMag) {
+    if (!(openHz > 0) || !(expectedHz > 0)) return false;
+    // Open note and fretted note must be meaningfully different pitches.
+    if (Math.abs(1200 * Math.log2(expectedHz / openHz)) < 120) return false;
+    const openComb = _ndHarmonicCombCount(magnitudes, binHz, openHz, bandPeakMag);
+    if (openComb < _ND_HARMONIC_FALLBACK_MIN_HARMONICS) return false;
+    const frettedComb = _ndHarmonicCombCount(magnitudes, binHz, expectedHz, bandPeakMag);
+    return openComb > frettedComb;
+}
+
+// Was the input SILENT across a ±halfWin window around centerT (visual/song
+// time)? Peak level below `threshold` = silence (player stopped / didn't play),
+// vs the low-string blind spot (string ringing, pitch unresolved). Returns
+// true/false, or null when there's no level telemetry in the window.
+function _ndIsSilentWindow(samples, centerT, halfWin, threshold) {
+    if (!Array.isArray(samples) || samples.length === 0) return null;
+    let peak = 0;
+    let inWindow = 0;
+    for (let i = samples.length - 1; i >= 0; i--) {
+        const s = samples[i];
+        if (!s) continue;
+        if (s.songT > centerT + halfWin) continue;
+        if (s.songT < centerT - halfWin) break;
+        inWindow++;
+        if (s.level > peak) peak = s.level;
+    }
+    if (inWindow === 0) return null;
+    return peak < threshold;
+}
+
+// Which already-judged note keys to RE-OPEN when the playhead jumps backward
+// (a seek-back / drill-loop restart), so a replayed section re-scores instead
+// of keeping its stale first-pass verdict. Pure → testable. `keys` are
+// noteResults keys of the form "<chartTime>_<s>_<f>". Returns [] unless this is
+// a genuine backward jump (> 0.25s, past normal frame jitter / pause); then
+// returns every key whose chart time is at/after the new playhead (minus the
+// timing window).
+function _ndKeysToReopenOnSeek(lastT, t, tolerance, keys) {
+    if (!Number.isFinite(lastT) || !(t < lastT - 0.25)) return [];
+    const floor = t - (Number.isFinite(tolerance) ? tolerance : 0);
+    const out = [];
+    for (const key of keys) {
+        const nt = parseFloat(String(key).split('_')[0]);
+        if (Number.isFinite(nt) && nt >= floor) out.push(key);
+    }
+    return out;
 }
 
 // Score a chord by checking each of its constituent notes against their
@@ -1511,6 +2435,17 @@ function _ndEncodeWavPcm16(chunks, sampleRate) {
     return buf;
 }
 
+// Pure health predicate for the scoring watchdog. Extracted so the
+// enabled/bridge/external/mic-callback decision is unit-testable without the
+// DOM + play-timing the full tick needs. Healthy when detection is on AND one
+// of the scoring inputs is live: the desktop bridge, an external MIDI provider
+// (keys/piano — opens no audio graph, so cbFresh is permanently false there and
+// _extActive must count as healthy or the watchdog spuriously banners + reopens
+// the mic against MIDI scoring), or a fresh mic callback.
+function _ndScoringHealthy(enabled, usingBridge, extActive, cbFresh) {
+    return !!(enabled && (usingBridge || extActive || cbFresh));
+}
+
 function createNoteDetector(options = {}) {
     const opts = options || {};
     // Highway is resolved lazily. A caller can pass `highway` in
@@ -1523,6 +2458,84 @@ function createNoteDetector(options = {}) {
         if (hw) return hw;
         hw = opts.highway || window.highway || null;
         return hw;
+    }
+
+    // The notes the player is actually being asked to play — the chart AS DRAWN.
+    //
+    // The highway filters the chart by the mastery slider, but getNotes() /
+    // getChords() still return every note in the 100% chart. Scoring the raw
+    // arrays retires notes that were never drawn as misses, so playing a lower
+    // difficulty perfectly still tanks the score (feedback#226). Every scoring,
+    // drill and calibration path must read the chart through these instead.
+    //
+    // Safe drop-ins: getFilteredNotes/getFilteredChords fall back to the raw
+    // arrays when the song has no phrase data (single-difficulty charts, GP
+    // imports), and the typeof guard falls back on a core too old to expose
+    // them — so behaviour is unchanged everywhere the filter isn't active.
+    function _ndChartNotes(h) {
+        const x = h || hw;
+        if (!x) return [];
+        if (typeof x.getFilteredNotes === 'function') return x.getFilteredNotes() || [];
+        return (x.getNotes && x.getNotes()) || [];
+    }
+    function _ndChartChords(h) {
+        const x = h || hw;
+        if (!x) return [];
+        if (typeof x.getFilteredChords === 'function') return x.getFilteredChords() || [];
+        return (x.getChords && x.getChords()) || [];
+    }
+
+    // Onset times of everything the player is expected to play — singles AND
+    // chords, sorted. Anything asking "is there anything to play here?" must look
+    // at both: many arrangements deliver chord constituents through getChords()
+    // rather than getNotes(), and a reduced difficulty often boils a passage down
+    // to chord stabs with no standalone notes left. Asking only about notes then
+    // reports an empty chart and bails on perfectly playable material.
+    function _ndChartOnsets(h) {
+        const ts = [];
+        for (const n of _ndChartNotes(h)) if (n && Number.isFinite(n.t)) ts.push(n.t);
+        for (const c of _ndChartChords(h)) if (c && Number.isFinite(c.t)) ts.push(c.t);
+        return ts.sort((a, b) => a - b);
+    }
+
+    // Anchors for the A/V offset sweep. Standalone notes are the primary set — a
+    // monophonic onset is the cleanest thing to correlate a detection against, and
+    // it's what the sweep was tuned on — so this deliberately does NOT widen the
+    // anchor set on a song that has any. But a reduced difficulty can leave a
+    // chart with nothing BUT chords, and reporting "no notes" there skips
+    // calibration silently. Fall back to the chord constituents rather than skip:
+    // flattened onto the chord's onset they're the same {s, f, t} shape the sweep
+    // already takes.
+    // The chart + difficulty the training bundle pins at song:ended. This is the
+    // LABEL for the take's WAV, and the WAV only contains the notes the highway
+    // actually drew — so it is FILTERED. Under a reduced mastery level the 100%
+    // chart asserts notes that are not in the audio, which teaches the detector to
+    // expect notes nobody played. The full chart stays recoverable from
+    // song.filename + arrangement; the drawn subset would NOT be recoverable from
+    // the full chart, because the phrase filter lives in the highway — so this is
+    // the lossless direction.
+    //
+    // mastery / hasPhraseData ride along so a consumer can tell a reduced-difficulty
+    // take from a full one. Without them a take at 60% is indistinguishable from a
+    // 100% take of a sparser song, and the dataset can't be segmented after the fact.
+    function _ndTrainingChartSnapshot() {
+        return {
+            notes:  _ndChartNotes(),
+            chords: _ndChartChords(),
+            mastery: (hw && hw.getMastery) ? hw.getMastery() : null,
+            hasPhraseData: !!(hw && hw.hasPhraseData && hw.hasPhraseData()),
+        };
+    }
+
+    function _ndCalibrationNotes() {
+        const singles = _ndChartNotes().filter((n) => n && Number.isFinite(n.t));
+        if (singles.length) return singles;
+        const out = [];
+        for (const c of _ndChartChords()) {
+            if (!c || !Number.isFinite(c.t)) continue;
+            for (const m of (c.notes || [])) if (m) out.push({ ...m, t: c.t });
+        }
+        return out;
     }
     const isDefault = !!opts.isDefault;
 
@@ -1607,6 +2620,10 @@ function createNoteDetector(options = {}) {
     // than single notes.
     let chordTimingHitThreshold = 0.150;
     let pitchHitThreshold = 20;
+    // Clean-grade thresholds — always <= the hit thresholds (clamped on load),
+    // so the clean band lives strictly inside the hit window. See _ndGradeClean.
+    let cleanTimingThreshold = 0.050;   // 50 ms
+    let cleanPitchThreshold = 12;       // cents
     let showTimingErrors = true;
     let showPitchErrors = true;
     // slopsmith#254 — the full-screen green/red edge flash on hit/miss.
@@ -1645,6 +2662,16 @@ function createNoteDetector(options = {}) {
     let missMarkerDuration = 2.0;
     let hitGlowDuration = 0.5;
     let inputGain = 1.0;
+    // Calibrated ENGINE input gain (desktop): the input-level wizard sets the
+    // engine source gain (bridge setGain('input', …)) so a hard-played DI peaks at
+    // CAL_TARGET_PEAK (-12 dBFS) — the level the rig_builder amps are built for, so
+    // a hot guitar/bass doesn't clip them on the way in. Distinct from `inputGain`
+    // above, which only scales the browser web-audio analysis path (no amps there).
+    // null until the user calibrates; re-applied on enable so it survives restarts.
+    let engineInputGain = null;
+    // Input-calibration target: hardest playing should peak here. 0.25 = -12 dBFS,
+    // matching the rig_builder amps' vst/src/amps/INPUT_CALIBRATION.md reference.
+    const CAL_TARGET_PEAK = 0.25;
     let selectedDeviceId = '';
     let selectedChannel = 'mono';
     // Detector pipeline latency compensation. 0.080 is the historical
@@ -1714,6 +2741,11 @@ function createNoteDetector(options = {}) {
             // candidate window, not pushing past it).
             if (s.chordTimingHitThreshold !== undefined) chordTimingHitThreshold = Math.max(timingHitThreshold, Math.min(timingTolerance, s.chordTimingHitThreshold));
             if (s.pitchHitThreshold !== undefined) pitchHitThreshold = Math.max(5, Math.min(pitchTolerance, s.pitchHitThreshold));
+            if (s.cleanTimingThreshold !== undefined) cleanTimingThreshold = Math.max(0.01, Math.min(timingHitThreshold, s.cleanTimingThreshold));
+            if (s.cleanPitchThreshold !== undefined) cleanPitchThreshold = Math.max(1, Math.min(pitchHitThreshold, s.cleanPitchThreshold));
+            // Clean thresholds live strictly inside the hit window.
+            if (cleanTimingThreshold > timingHitThreshold) cleanTimingThreshold = timingHitThreshold;
+            if (cleanPitchThreshold > pitchHitThreshold)   cleanPitchThreshold = pitchHitThreshold;
             if (s.showTimingErrors !== undefined) showTimingErrors = !!s.showTimingErrors;
             if (s.showPitchErrors !== undefined) showPitchErrors = !!s.showPitchErrors;
             if (s.edgeFlash !== undefined) edgeFlashEnabled = !!s.edgeFlash;
@@ -1728,11 +2760,19 @@ function createNoteDetector(options = {}) {
             if (s.missMarkerDuration !== undefined) missMarkerDuration = Math.max(0.5, Math.min(5, s.missMarkerDuration));
             if (s.hitGlowDuration !== undefined) hitGlowDuration = Math.max(0.1, Math.min(2, s.hitGlowDuration));
             if (Number.isFinite(s.inputGain)) inputGain = Math.max(0.1, Math.min(5, s.inputGain));
+            if (Number.isFinite(s.engineInputGain)) engineInputGain = Math.max(0.1, Math.min(5, s.engineInputGain));
             if (s.latencyOffset !== undefined) latencyOffset = s.latencyOffset;
             // Clamp to the slider's range so a stale persisted value
             // (older build, manual edit) can't put scoring in a state the
             // UI can't represent.
             if (s.chordHitRatio !== undefined) chordHitRatio = Math.max(0.25, Math.min(1, s.chordHitRatio));
+            // Auto-drill threshold (contiguous misses → drill; 0 = off). Also
+            // persisted to localStorage by settings.html; accept it here so a
+            // host/test can drive it programmatically.
+            if (s.autoDrillMisses !== undefined) {
+                const n = parseInt(s.autoDrillMisses, 10);
+                _autoDrillMisses = (Number.isFinite(n) && n > 0) ? n : 0;
+            }
             // Detection confidence floor — clamp to a sensible range.
             // Below 0.05, even pure noise becomes a "detection"; above
             // 0.50, even confident YIN/CREPE frames get rejected on
@@ -1742,6 +2782,18 @@ function createNoteDetector(options = {}) {
             }
         }
     } catch (e) { /* localStorage unavailable */ }
+
+    // Persist the input calibration across the host re-setting the SHARED engine
+    // input gain whenever a tone/preset loads (applyPresetGainLevels) — including
+    // the default tone at startup, which otherwise wipes the calibration on every
+    // restart. Re-assert the calibrated value a few times shortly after load to win
+    // the startup default-tone race; enable() re-applies too (the reliable backstop
+    // when the user turns Detect on to practice). Default instance only, and only
+    // when actually calibrated. (The clean long-term fix is host-side: a persistent
+    // input-calibration stage independent of the per-preset input gain.)
+    if (isDefault && engineInputGain != null) {
+        for (const ms of [800, 2500, 5000]) setTimeout(() => _ndApplyEngineGain(), ms);
+    }
     // Chord window invariant — single-note strict can't exceed chord
     // (a stored chord value smaller than the loaded strict threshold
     // would invert the relationship); and chord can't exceed the outer
@@ -1813,6 +2865,23 @@ function createNoteDetector(options = {}) {
     let inputPeak = 0;
     let peakDecay = 0;
 
+    // Input-dropout watchdog (ported from slopsmith note_detect 1.39.1). The
+    // "played a whole song into the void" failure: the interface drops the input
+    // (USB glitch, driver, audio focus) or the detector never came up, and
+    // nothing scores — invisible until the end-of-song summary. We stamp every
+    // audio callback and, while detection is wanted and the song is playing,
+    // alert + auto-recover within ~2s if the callbacks stop. Browser-only (the
+    // desktop bridge owns its own input health).
+    let _lastAudioCbT = 0;            // Date.now() of the last onaudioprocess
+    let _maxCbGapMs = 0;              // worst inter-callback gap this play (starvation gauge)
+    let _scoringStalled = false;      // banner state (not scoring while playing)
+    let _wdPlayStartT = 0;            // when the current playing+wantsDetect stretch began
+    let _inputLost = false;           // track ended/muted (device dropped)
+    let _lastInputRecover = 0;        // throttle re-acquire so a glitch storm can't thrash
+    let scoringWatchdog = null;       // persistent setInterval handle (cleared in destroy)
+    let _healthTrack = null;          // the live input MediaStreamTrack (for dropout telemetry)
+    let _healthHandlers = null;       // { track, ended, mute, unmute } — stored so we can detach before rebinding
+
     // Calibration Wizard v2 — system setup only (safe settings; no scoring thresholds)
     let _calWizardEl = null;
     let _calWizardTick = null;
@@ -1871,6 +2940,22 @@ function createNoteDetector(options = {}) {
     let currentSection = null;
     const noteResults = new Map(); // key -> judgment object
 
+    // Position-aware score ledger. One compact entry per COUNTED judgment,
+    // keyed by the SAME key as noteResults (so the two prune in lockstep) but
+    // never garbage-collected — noteResults is pruned for memory (see the gc
+    // interval), so it can't be replayed to rebuild the score after a big
+    // seek-back. This ledger is the source of truth for _recomputeScoreToPosition,
+    // which fires when the player repositions BACKWARD in the song (Restart
+    // button, scrub-back) so the HUD reflects only the notes up to the new
+    // playhead instead of keeping the stale cumulative total. Entry shape:
+    // { t: chart-note time (s), hit: bool, chord: bool }. Cleared in resetScoring().
+    const _scoreLedger = new Map();
+    // song:seek subscription (per-instance, bound from enable(), torn down in
+    // destroy() — survives the per-song silent-disable like the reArm/endOfSong
+    // listeners). See _onSongSeekReposition / _seekResetBindEvents.
+    let seekResetSubscribed = false;
+    let seekResetOnSeekFn = null;
+
     // ── Miss-category diagnostic (#254 follow-up) ─────────────────────
     // Counts WHY a judgment missed so a session report can isolate the
     // dominant failure mode — pure misses → mic/audio chain; chord-partial
@@ -1906,6 +2991,9 @@ function createNoteDetector(options = {}) {
     };
     const _diagSingles = { hits: 0, misses: 0 };
     const _diagChords  = { hits: 0, misses: 0 };
+    // Clean vs loose HITS — a low clean_rate next to high accuracy means
+    // sloppy-but-technically-hit (the honest-pass signal).
+    const _diagClean = { clean: 0, loose: 0 };
     // Per-string. 8 covers 4/5/6/7/8-string arrangements without resizing.
     const _diagPerString = Array.from({ length: 8 }, () => ({ hits: 0, misses: 0 }));
     // Signed errors for matched judgments (excludes pure misses where no
@@ -2054,6 +3142,15 @@ function createNoteDetector(options = {}) {
     // the summary so the two modals don't stack; _runDeferredSummary()
     // shows it once the consent flow closes.
     let _summaryDeferred = false;
+    // When the host's global "Autoplay & auto-exit" option is on, a natural
+    // song end would otherwise bounce the user back to the menu after a short
+    // grace timer — clobbering this results panel. On song end we claim that
+    // exit via window.slopsmith.holdAutoExit() and stash the returned release
+    // here; dismissing the summary calls it to perform the deferred return
+    // (or drops it, without navigating, when leaving via another path). Null
+    // when the option is off / unavailable, so the legacy "close just hides
+    // the panel, stay on the player" behaviour is preserved.
+    let _ndAutoExitRelease = null;
     // One XP submission per take: set when _endOfSongOnEnded successfully
     // hands the session score to the minigames profile, cleared by
     // resetScoring() (which the playSong wrapper runs on every song switch
@@ -2076,6 +3173,11 @@ function createNoteDetector(options = {}) {
     // doesn't flicker. Pruned alongside noteResults; cleared on reset.
     const _susActiveUntil = new Map();
 
+    // Last playhead checkMisses() saw — for spotting a backward seek (drill A-B
+    // loop wrap or manual seek-back) on the browser path so the replayed
+    // section re-scores. null = no scan yet (startup / post-reset).
+    let _ndLastMissScanT = null;
+
     // Drill mode (slopsmith plugin-API: loop:restart event from #198).
     // Activates whenever slopsmith has an A-B loop set; each loop wrap
     // snapshots the just-finished iteration's per-iteration scoring
@@ -2095,6 +3197,14 @@ function createNoteDetector(options = {}) {
     // identity that matches the original .on registration.
     let drillOnLoopRestartFn = null;
     let drillOnSongChangedFn = null;
+    let drillOnLoopChangedFn = null;
+    // Safety-net poll pacing for hosts that don't emit
+    // playback:loop-set / playback:loop-cleared (older cores, or the
+    // manual A/B buttons before feedBack emitted loop-set for them).
+    // Event-driven sync is primary; updateHUD only falls back to a
+    // direct getLoop() read this often.
+    const DRILL_LOOP_POLL_MS = 1000;
+    let drillLoopPollLastMs = 0;
     // End-of-song summary subscription. Bound from enableImpl() so the
     // drill-mode listener count test (which calls _bindDrillEvents()
     // directly without going through enable) keeps seeing exactly the
@@ -2125,6 +3235,54 @@ function createNoteDetector(options = {}) {
     // of drill state (iteration push, live counter tick, activation
     // change); _drillRender clears it after redrawing.
     let drillDirty = true;
+
+    // ── Drill conductor state (speed/goal orchestrator) ───────────────
+    // Ported from slopsmith note_detect 1.39.1. Layered ON TOP of the
+    // loop:restart iteration foundation above (drillIterations et al.) — the
+    // conductor has its OWN loop:restart listener (_drillConductorOnWrap) and
+    // its own scoring, and does not replace the foundation. startDrill() arms
+    // an A-B loop at a reduced speed with a per-iteration accuracy goal; each
+    // completed iteration that clears the goal steps the speed up one ladder
+    // rung; clearing the goal at full speed graduates (drops the loop, restores
+    // speed). All null/0/false when no conductor-driven drill is running — a
+    // plain manual A-B loop still scores via the foundation but never touches
+    // this state.
+    let drillConductorActive = false;
+    let drillConductorLadder = null;        // default _ND_DRILL_DEFAULT_LADDER [0.8, 0.9, 1.0] — slow → full; re-read at construction/resetScoring
+    let drillConductorRung = 0;             // index into the ladder
+    let drillConductorGoal = _ND_DRILL_DEFAULT_GOAL;  // 0..1 iteration accuracy to advance
+    let drillConductorBest = 0;             // best iteration accuracy (0..1) at the current rung
+    let drillConductorFailStreak = 0;       // consecutive sub-goal passes at the current rung → auto-slowdown at 3
+    let drillConductorTopClears = 0;        // consecutive full-speed clears banked → graduate at _ND_DRILL_FULLSPEED_REPS
+    let drillConductorFocus = null;         // coaching string shown in the HUD ("Late by 30ms")
+    let drillConductorLabel = null;
+    let drillConductorSavedSpeed = null;    // host speed before the drill, restored on end
+    let drillConductorRange = null;         // {loopStart, loopEnd, judgeStart, judgeEnd}
+    // "Into it & out of it": when opted in, graduating the tight loop WIDENS it
+    // by a bar each side (snapped to downbeats) and re-earns it, so the player
+    // practices playing into and out of the hard passage, not just isolating it.
+    let drillConductorExpandsLeft = 0;      // remaining auto-expansions (0 = off)
+    let drillConductorOnWrapFn = null;      // bound loop:restart listener (own, not via the foundation)
+    let _drillHudRemoveTimer = null;        // pending graduation-HUD fade-out timeout (cancelled if a new drill shows its HUD first)
+    let _ndDrillLastChartT = 0;             // chart time last tick — a backward jump = a loop wrap
+    let _ndDrillLastScoredPerf = 0;         // perf ms of the last scored wrap (dedupe loop:restart vs chart-tick)
+    // Beat-locked drill metronome (playhead-driven) — see _drillInitBeats.
+    let _drillBeatTimes = [];               // beat chart-times within [loopStart, loopEnd]
+    let _drillBeatIdx = 0;                  // cursor: next beat not yet scheduled
+    const _CLICK_LOOKAHEAD_S = 0.12;        // chart-seconds to schedule ahead (covers the 33ms HUD tick)
+    const _ndPerfNow = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const _ndMmSs = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+    // Auto-drill (jump into a drill loop mid-song after a run of misses). See
+    // _ndAutoDrillShouldTrigger. `_autoDrillMisses` is the threshold (0 = off),
+    // cached from settings at enable()/resetScoring; the streak + first/last
+    // times track the current contiguous-miss run; the cooldown stops an
+    // immediate re-fire right after one drill is triggered.
+    let _autoDrillMisses = _ndAutoDrillMissesSetting();
+    let _autoDrillMissStreak = 0;
+    let _autoDrillFirstMissT = NaN;
+    let _autoDrillLastMissT = NaN;
+    let _autoDrillCooldownUntil = 0;
 
     // Detection state
     let detectedMidi = -1;
@@ -2183,6 +3341,30 @@ function createNoteDetector(options = {}) {
     const _chordLastResult = new Map();
     let lastChordTime = -Infinity;
 
+    // Bass miss rescue: a bass DI's fundamental is weak and the live 4096-pt
+    // detection window can't resolve a 55 Hz note, so correctly-played low
+    // notes retire as misses. Instead we buffer recent raw audio and, when a
+    // bass single note is about to retire, re-check its pitch on a long window
+    // CENTERED on its expected time (the chart tells us where it should be) with
+    // the harmonic-comb rescue in _ndConstraintCheckString. Ported from
+    // slopsmith note_detect 1.39.1. Bass-only; cleared on resetScoring.
+    const _RESCUE_BUF_MAX = 32768;   // ~680 ms @ 48 kHz — covers retire lag + half-window
+    const _RESCUE_WIN = 16384;       // ~340 ms — resolves a 55 Hz fundamental
+    let _rescueBuf = new Float32Array(0);
+    let _rescueBufEndT = 0;          // hw time (s) of the newest sample in _rescueBuf
+    let _rescueCalls = 0, _rescueWindows = 0, _rescueHits = 0, _rescueSkippedSilent = 0;
+    // Per-tick rescue-FFT budget. One conceded bass miss can fire up to ~5
+    // rescue windows (_tryBassRescue) + 1 attribution FFT (_missAnalysisAtNote),
+    // all 16384-pt. Normal play concedes ~1 miss/tick — well under this. But
+    // after a backward seek / lag spike / drill-loop wrap a whole batch of misses
+    // retires on a single checkMisses tick; unbounded that is hundreds of ms of
+    // synchronous FFT and dropped frames. Cap the windows spent per tick (≈4
+    // misses' worth); once spent, the remaining conceded bass misses this tick
+    // retire as PLAIN misses (no rescue, no attribution). Rescue is purely
+    // additive — it only upgrades a miss to a hit — so one landing a frame late,
+    // or not at all under a storm, is invisible to scoring.
+    const _RESCUE_WINDOWS_PER_TICK = 24;
+
     // Tuning — per-instance so panels can be on different songs.
     // tuningOffsets is resized to match the actual string count on enable();
     // the initial 6-element array is a safe default for 6-string guitar
@@ -2230,6 +3412,25 @@ function createNoteDetector(options = {}) {
     // existing Web-Audio teardown in stopAudio() is null-checked, so it
     // doesn't need its own branch on this flag.
     let usingDesktopBridge = false;
+    // Per-instance identity for the cross-instance ML gate refcount.
+    const _ndGateToken = {};
+    // Arm/suspend engine ML for THIS instance. ML is read only when the per-tick
+    // loop runs matchNotes/detectNotes/scoreChord — i.e. detection is live, on
+    // the desktop bridge, and NEITHER the host engine-verifier NOR a contained
+    // verifier is driving the chart slot (both score via the harmonic-comb
+    // NoteVerifier and never read ML). Native-frame mode and the non-verifier
+    // fallback keep both flags false, so they arm ML. Driven every detection
+    // tick (below) so it converges to the right state no matter how those flags
+    // changed — far more robust than syncing at each individual transition.
+    function _ndUpdateMlGate() {
+        // Mirror exactly the conditions under which the detection tick does
+        // ML-reading work: live + on the bridge + not the host verifier + the
+        // chart slot isn't held by a contained chart (ours OR a same-source
+        // sibling's — both bail the tick before any ML read).
+        const wantsMl = !!(enabled && usingDesktopBridge && !_ndUsingEngineVerifier
+            && !_ndHostChartSuspended && !_ndOtherOwnsOurSlot());
+        _ndSyncMlGate(_ndGateToken, wantsMl, _ndBridgeAudio());
+    }
     // Opt-in (gear toggle, `nativeDetection`) sub-mode of the desktop
     // bridge: pull the engine's post-gate PCM via getRawAudioFrame and run
     // note_detect's OWN YIN/HPS/CREPE on it, instead of consuming the
@@ -2250,7 +3451,7 @@ function createNoteDetector(options = {}) {
     // changes audio device the detector restarts via the
     // restartAudio chain and refreshes this value.
     let bridgeSampleRate = 48000;
-    // Cached `window.slopsmithDesktop` reference captured at
+    // Cached `window.feedBackDesktop` reference captured at
     // startAudio() when the bridge path is active, so matchNotes()'s
     // chord branch can dispatch `audio.scoreChord(ctx)` without
     // re-resolving from window on every tick. Cleared by stopAudio().
@@ -2284,6 +3485,29 @@ function createNoteDetector(options = {}) {
     // *Available helpers gate the bridge path the same way the inline typeof
     // checks used to. `a` is bridgeDesktop.audio.
     function _ndBridgeAudio() { return (bridgeDesktop && bridgeDesktop.audio) || null; }
+    // Resolve the engine audio bridge FRESH — the cached bridgeDesktop is only set
+    // while detection is enabled, but the calibration wizard can run earlier in
+    // onboarding; fall back to the cached handle.
+    function _ndResolveAudioBridge() {
+        const d = (typeof window !== 'undefined') ? window.feedBackDesktop : null;
+        return (d && d.audio) || _ndBridgeAudio();
+    }
+    // Set the engine input gain live (bridge setGain('input', …)). Used both to
+    // measure at unity during calibration and to apply the calibrated value.
+    // Returns true if the bridge accepted it (i.e. we're on desktop).
+    function _ndSetEngineGain(g) {
+        const a = _ndResolveAudioBridge();
+        if (a && typeof a.setGain === 'function') {
+            try { a.setGain('input', g); return true; } catch (_) { /* best-effort */ }
+        }
+        return false;
+    }
+    // Re-assert the calibrated engine input gain (the wizard's result). No-op
+    // until the user calibrates, or off-desktop.
+    function _ndApplyEngineGain() {
+        if (engineInputGain == null) return false;
+        return _ndSetEngineGain(engineInputGain);
+    }
     // True only when the addon exposes the FULL source-indexed scoring API this
     // instance routes to once bound. Binding a source without these would silently
     // break scoring on a downlevel/partial addon — so we never bind unless ready.
@@ -2374,14 +3598,14 @@ function createNoteDetector(options = {}) {
             return a.getPitchDetection();
         return Promise.resolve(null);
     }
-    // Free an engine source we allocated. Re-resolves window.slopsmithDesktop
+    // Free an engine source we allocated. Re-resolves window.feedBackDesktop
     // because stopAudio() clears bridgeDesktop before destroy() runs.
-    // Best-effort removeSource(id). Re-resolves window.slopsmithDesktop because
+    // Best-effort removeSource(id). Re-resolves window.feedBackDesktop because
     // stopAudio() clears bridgeDesktop. Returns true iff the source was freed
     // (or there was nothing to free).
     function _ndTryFreeSource(id) {
         if (id == null) return true;
-        const d = (typeof window !== 'undefined') ? window.slopsmithDesktop : null;
+        const d = (typeof window !== 'undefined') ? window.feedBackDesktop : null;
         const a = d && d.audio;
         if (!a || typeof a.removeSource !== 'function') return false;
         try {
@@ -2412,6 +3636,44 @@ function createNoteDetector(options = {}) {
         _ndOwnsSource = false;
         sourceId = null;
     }
+
+    // ── Onboarding-selected input source (audio-input capability domain) ───────
+    // The PHYSICAL input device + input channel are chosen ONCE in the onboarding
+    // Input Setup wizard (input_setup → audio-input 'select-source'). Opening the
+    // domain's CURRENTLY-selected source runs the audio_engine provider's
+    // source.open, which calls setDevice()+startAudio() on the native engine for
+    // THAT device (ASIO included). We open it before BOTH live detection and
+    // calibration so whatever device + input the user picks in the wizard is what
+    // note detection uses — and re-opening picks up a selection that changed
+    // since enable. The channel is applied on top by the engine's saved device
+    // settings (set during the wizard's calibration) + our setSourceInputChannel.
+    // Degrades to a no-op (returns false) on a host without the capability
+    // runtime / domain — the caller's legacy startAudio is the fallback. Distinct
+    // requester ids keep the detect-lifetime ref and the transient calibration
+    // ref independent (the domain ref-counts per requester).
+    const ND_AUDIO_REQUESTER = 'note_detect';
+    const ND_AUDIO_CAL_REQUESTER = 'note_detect:calibration';
+    async function _ndOpenSelectedInputSource(requesterId, purpose) {
+        const caps = (typeof window !== 'undefined') && window.slopsmith && window.slopsmith.capabilities;
+        if (!caps || typeof caps.command !== 'function') return false;
+        try {
+            const res = await caps.command('audio-input', 'open-source', {
+                requester: requesterId,
+                // No requiredChannelShape: open the source at its native shape
+                // (the compat check then always passes — mono or stereo device).
+                // Note detection picks its own input channel via the engine's
+                // setSourceInputChannel, independent of the session channel shape.
+                payload: { purpose: purpose || 'note-detection' },
+            });
+            return !!(res && (res.outcome === 'handled' || res.status === 'open'));
+        } catch (_) { return false; }
+    }
+    async function _ndCloseSelectedInputSource(requesterId) {
+        const caps = (typeof window !== 'undefined') && window.slopsmith && window.slopsmith.capabilities;
+        if (!caps || typeof caps.command !== 'function') return;
+        try { await caps.command('audio-input', 'close-source', { requester: requesterId, payload: {} }); }
+        catch (_) { /* best-effort */ }
+    }
     // True when the desktop engine exposes the continuous chart-verifier
     // API (audio.setChart / audio.getNoteVerdicts) AND a chart has been
     // pushed for the current song. When set, the desktop detect loop drains
@@ -2441,6 +3703,23 @@ function createNoteDetector(options = {}) {
     // the live signature diverges from this, covering late chart load and
     // mid-session arrangement switches.
     let _ndVerifierChartSig = '';
+    // Engine-drain health counters (surfaced in the diagnostic export). Every
+    // way a drained verdict can fail to reach the HUD is silent by
+    // construction — a `continue` in the drain loop — so a scoring counter that
+    // freezes or leaps has no on-disk trace. These give one.
+    //   dropUnknownId       : verdict whose id isn't in _ndVerifierChartById.
+    //                         Non-zero => the engine's chart and ours disagree,
+    //                         and those notes are scored by neither.
+    //   suppressedRedelivery: verdict for a note we already counted, arriving
+    //                         again. Non-zero is EXPECTED after a mid-song
+    //                         setChart (which un-finalizes the whole chart
+    //                         engine-side); it means the ledger guard below did
+    //                         its job. Before that guard existed these
+    //                         double-counted.
+    //   maxBatch            : largest single drain. drainVerdicts() is an
+    //                         uncapped swap, so a big batch means the engine ran
+    //                         a long stretch we never picked up.
+    const _ndDrainStats = { dropUnknownId: 0, suppressedRedelivery: 0, maxBatch: 0 };
     // Last playhead pushed to the engine, in corrected song time. Lets
     // _ndDrainEngineVerdicts spot a backward jump (drill A-B loop wrap or a
     // manual seek-back) and clear the dedup entries the engine is re-opening.
@@ -2591,6 +3870,7 @@ function createNoteDetector(options = {}) {
                 missMarkerDuration,
                 hitGlowDuration,
                 inputGain,
+                engineInputGain,
                 latencyOffset,
                 chordHitRatio,
                 detectionConfidenceMin,
@@ -2686,7 +3966,7 @@ function createNoteDetector(options = {}) {
             // skips this branch — those callers own the lifecycle and
             // expect a real Web-Audio graph, e.g. for tap-tempo or
             // visualisation taps.
-            const desktop = (typeof window !== 'undefined') ? window.slopsmithDesktop : null;
+            const desktop = (typeof window !== 'undefined') ? window.feedBackDesktop : null;
             const canUseDesktopBridge = !externalStream && !externalAudioCtx
                 && desktop && desktop.isDesktop
                 && desktop.audio
@@ -2698,9 +3978,17 @@ function createNoteDetector(options = {}) {
                     bridgeReady = await desktop.audio.isAvailable();
                 } catch (_) { /* treat as unavailable */ }
                 if (bridgeReady) {
+                    // Tie live detection to the onboarding Input Setup wizard's
+                    // selected input: open the audio-input domain's selected
+                    // source, which configures + starts the native engine on that
+                    // device (ASIO included) before we read pitch. No-op without
+                    // the domain — the legacy startAudio below is the fallback.
+                    await _ndOpenSelectedInputSource(ND_AUDIO_REQUESTER, 'note-detection');
                     // Start the engine if the Audio Plugins panel hasn't
                     // already done so — without it getPitchDetection
                     // returns sentinel values (frequency: -1) forever.
+                    // (When open-source above handled it, the engine is already
+                    // running on the selected device, so this is a no-op.)
                     try {
                         const running = typeof desktop.audio.isAudioRunning === 'function'
                             ? await desktop.audio.isAudioRunning()
@@ -2823,6 +4111,11 @@ function createNoteDetector(options = {}) {
                     }
 
                     detectInterval = setInterval(async () => {
+                        // Converge the ML gate every tick — arms in modes that
+                        // read ML (native-frame / non-verifier fallback), suspends
+                        // under the host or contained verifier. Cheap: a Set check
+                        // that only hits the bridge on an actual state change.
+                        _ndUpdateMlGate();
                         if (!enabled || processingFrame) return;
                         processingFrame = true;
                         const gen = sessionGen;
@@ -3119,6 +4412,8 @@ function createNoteDetector(options = {}) {
 
             sourceNode = audioCtx.createMediaStreamSource(stream);
             const streamChannels = sourceNode.channelCount;
+            // Watch this stream's track for a mid-session interface drop.
+            try { _bindStreamHealth(stream); } catch (_) {}
 
             gainNode = audioCtx.createGain();
             gainNode.gain.value = inputGain;
@@ -3145,6 +4440,16 @@ function createNoteDetector(options = {}) {
             pendingBuffer = null;
 
             processor.onaudioprocess = (e) => {
+                // Heartbeat: stamp every callback (even when disabled) so the
+                // scoring watchdog can tell a stalled audio graph from a quiet
+                // instrument. Also track the worst inter-callback gap — the
+                // direct measure of main-thread starvation. Cheap; runs ~20×/s.
+                const _cbNow = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
+                if (_lastAudioCbT) {
+                    const gap = _cbNow - _lastAudioCbT;
+                    if (gap > _maxCbGapMs) _maxCbGapMs = gap;
+                }
+                _lastAudioCbT = _cbNow;
                 if (!enabled) return;
                 const input = e.inputBuffer.getChannelData(0);
                 const prev = accumBuffer;
@@ -3207,7 +4512,203 @@ function createNoteDetector(options = {}) {
         }
     }
 
+    // Watch the live input MediaStreamTrack for the interface dropping out
+    // mid-session (USB/driver glitch, audio focus loss). `ended`/`mute` mark the
+    // input lost + surface it (not left guessing why nothing scored) and, after
+    // a short grace for the device to self-heal, re-acquire ONCE — throttled so
+    // a flapping device can't thrash getUserMedia. `unmute` clears it.
+    // Detach the ended/mute/unmute listeners bound by a previous
+    // _bindStreamHealth. On the shared externalStream path the same track
+    // survives restart cycles, so without this each startAudio() would stack
+    // another set of closures on it and fire markLost() N times per drop.
+    function _unbindStreamHealth() {
+        if (!_healthHandlers) return;
+        const { track, ended, mute, unmute } = _healthHandlers;
+        try {
+            track.removeEventListener('ended', ended);
+            track.removeEventListener('mute', mute);
+            track.removeEventListener('unmute', unmute);
+        } catch (_) { /* track event API unavailable */ }
+        _healthHandlers = null;
+    }
+
+    function _bindStreamHealth(s) {
+        if (!s || typeof s.getAudioTracks !== 'function') return;
+        const track = s.getAudioTracks()[0];
+        if (!track) return;
+        // Drop any prior binding first so restart cycles don't accumulate
+        // duplicate listeners on a reused track.
+        _unbindStreamHealth();
+        _healthTrack = track;   // captured for the dropout-telemetry record
+        const markLost = (why) => {
+            if (_inputLost || !enabled) return;
+            _inputLost = true;
+            console.warn(`[note_detect] input ${why} — the audio interface dropped the input stream`);
+            try { updateButton(); } catch (_) {}
+            setTimeout(() => {
+                if (!enabled || !_inputLost) return;
+                const now = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
+                if (now - _lastInputRecover < 4000) return;
+                _lastInputRecover = now;
+                console.warn('[note_detect] re-acquiring input after drop');
+                try { restartAudio(); } catch (_) {}
+            }, 1500);
+        };
+        const onEnded = () => markLost('ended');
+        const onMute = () => markLost('muted');
+        const onUnmute = () => {
+            if (!_inputLost) return;
+            _inputLost = false;
+            try { updateButton(); } catch (_) {}
+        };
+        try {
+            track.addEventListener('ended', onEnded);
+            track.addEventListener('mute', onMute);
+            track.addEventListener('unmute', onUnmute);
+            _healthHandlers = { track, ended: onEnded, mute: onMute, unmute: onUnmute };
+        } catch (_) { /* track event API unavailable */ }
+    }
+
+    // Scoring watchdog. Bound ONCE at construction (default singleton), NOT
+    // inside startAudio: the worst failure (a getUserMedia race that makes
+    // startAudio return false and silently turns Detect off) happens precisely
+    // when startAudio never succeeds, so a watchdog created there would never
+    // run for it. Instead this keys on intent: the user wants detection AND the
+    // song is playing, but nothing is scoring — covering BOTH a never-started
+    // detector and a mid-play input drop, recovering each the right way.
+    function _bindScoringWatchdog() {
+        if (!isDefault || scoringWatchdog) return;
+        scoringWatchdog = setInterval(_scoringWatchdogTick, 1000);
+        // Don't pin the Node event loop open in tests (no-op in the browser).
+        if (scoringWatchdog && typeof scoringWatchdog.unref === 'function') scoringWatchdog.unref();
+    }
+
+    function _scoringWatchdogTick() {
+        const now = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
+        // In split mode the default singleton is suppressed — a panel owns
+        // capture. Without this guard the watchdog would call enable() on the
+        // suppressed default and bring the main HUD/mic back on top of P1.
+        // Mirrors the check in _reArmOnSongLoaded() and construct-time auto-enable.
+        if (typeof window !== 'undefined' && window.__ndSuppressDefault) {
+            _wdPlayStartT = 0; _clearScoringStall(); return;
+        }
+        const playing = !!(window.slopsmith && window.slopsmith.isPlaying);
+        // Only meaningful while playing AND the user wants detection on.
+        if (!playing || !detectPreference) { _wdPlayStartT = 0; _clearScoringStall(); return; }
+        if (!_wdPlayStartT) { _wdPlayStartT = now; _maxCbGapMs = 0; }  // fresh play: reset starvation gauge
+        // Grace: let enable()/startAudio come up after Play before judging.
+        if (now - _wdPlayStartT < 2500) return;
+        // Healthy = detection enabled AND the audio callback fired recently. The
+        // bridge path doesn't use onaudioprocess, so treat enabled-on-bridge as
+        // healthy — its own input handling owns that case.
+        const cbFresh = (now - _lastAudioCbT) < 1800;
+        if (_ndScoringHealthy(enabled, usingDesktopBridge, _extActive, cbFresh)) { _clearScoringStall(); return; }
+        // Keys/piano arrangements are scored by an external MIDI provider, never
+        // the mic. A keys song idle-waiting for its provider to bind is legitimately
+        // enabled=false (enableImpl bails without opening the mic) — not a dropped
+        // input. The _extWatchOpen watcher owns (re)binding, so never banner or
+        // re-open the mic here regardless of enabled/_extActive state.
+        if (_ndIsExternalScoredArrangement()) { _clearScoringStall(); return; }
+        // Wants detection, song playing, but not scoring. Surface loudly NOW
+        // (seconds in, not at song end) and auto-recover the right way:
+        // re-enable if Detect fell off, or re-acquire the input if it's
+        // enabled-but-dead. Throttled.
+        if (!_scoringStalled) {
+            _scoringStalled = true;
+            _inputLost = true;
+            console.warn(`[note_detect] scoring watchdog: playing + detect wanted, but not scoring (enabled=${enabled}, cbAgeMs=${now - _lastAudioCbT}) — recovering`);
+            try { updateButton(); } catch (_) {}
+            try { _showScoringStallBanner(); } catch (_) {}
+            try { _logInputDropout(now - _lastAudioCbT); } catch (_) {}
+        }
+        if (now - _lastInputRecover >= 4000) {
+            _lastInputRecover = now;
+            if (!enabled) {
+                console.warn('[note_detect] scoring watchdog: re-enabling detection');
+                try { Promise.resolve(enable()).catch(() => {}); } catch (_) {}
+            } else {
+                console.warn('[note_detect] scoring watchdog: re-acquiring input');
+                try { restartAudio(); } catch (_) {}
+            }
+        }
+    }
+
+    function _clearScoringStall() {
+        if (!_scoringStalled) return;
+        _scoringStalled = false;
+        _inputLost = false;
+        try { updateButton(); } catch (_) {}
+        try { _hideScoringStallBanner(); } catch (_) {}
+    }
+
+    // A loud banner the moment scoring goes dead mid-play — caught in seconds,
+    // not at the end-of-song summary. Self-heals (auto-reconnect above); a
+    // manual button is offered in case the device needs a kick.
+    function _showScoringStallBanner() {
+        let banner = instanceRoot.querySelector('.nd-scoring-stall');
+        if (!banner) {
+            banner = document.createElement('div');
+            banner.className = 'nd-scoring-stall fixed top-3 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-3 bg-red-900/95 border-2 border-red-500 rounded-xl px-4 py-2.5 shadow-2xl text-sm';
+            banner.innerHTML = '<span class="text-red-100 font-semibold">⚠ Detect is ON but not hearing your instrument — input dropped. Reconnecting…</span>'
+                + '<button class="nd-scoring-stall-retry px-2 py-1 bg-red-700 hover:bg-red-600 rounded text-xs text-white">Reconnect now</button>';
+            instanceRoot.appendChild(banner);
+            const retry = banner.querySelector('.nd-scoring-stall-retry');
+            if (retry) retry.onclick = () => { try { restartAudio(); } catch (_) {} };
+        }
+        banner.style.display = '';
+    }
+
+    function _hideScoringStallBanner() {
+        const banner = instanceRoot.querySelector('.nd-scoring-stall');
+        if (banner) banner.remove();
+    }
+
+    // Dropout telemetry — captures the discriminating state at the moment
+    // scoring went dead so a single occurrence settles rig-vs-program without a
+    // replay (audio_ctx_state parked = OS/rig; track ended/muted = device
+    // dropped; live + running + high heap = main-thread starvation). Streamed to
+    // the live JSONL (correlates with the session) + console.
+    function _logInputDropout(sinceCbMs) {
+        let heapMb = null;
+        try {
+            if (typeof performance !== 'undefined' && performance.memory) {
+                heapMb = Math.round(performance.memory.usedJSHeapSize / 1048576);
+            }
+        } catch (_) {}
+        const rec = {
+            type: 'input_dropout',
+            schema: 'note_detect.live.input_dropout.v1',
+            ts: new Date().toISOString(),
+            plugin_version: _ND_VERSION,
+            since_last_cb_ms: sinceCbMs,
+            enabled,
+            audio_ctx_state: (audioCtx && audioCtx.state) || null,
+            sample_rate: (audioCtx && audioCtx.sampleRate) || null,
+            frame_size: frameSize,
+            processing_frame: processingFrame,
+            max_cb_gap_ms: _maxCbGapMs,
+            rec_armed: !!(_recArmed || _recArmedForTraining),
+            using_bridge: usingDesktopBridge,
+            arrangement: currentArrangement || null,
+            track_ready: (_healthTrack && _healthTrack.readyState) || null,
+            track_muted: _healthTrack ? !!_healthTrack.muted : null,
+            track_enabled: _healthTrack ? !!_healthTrack.enabled : null,
+            heap_mb: heapMb,
+        };
+        try { console.warn('[note_detect] input_dropout', JSON.stringify(rec)); } catch (_) {}
+        try { if (_liveSessionId) _streamLiveJudgment(rec); } catch (_) {}
+    }
+
     function stopAudio() {
+        // Drop this instance's ML-gate claim while the bridge is still
+        // resolvable (bridgeDesktop is cleared below) so the engine ML pipeline
+        // suspends once no other detector instance still needs it. Explicit
+        // false rather than _ndUpdateMlGate() — usingDesktopBridge is still true
+        // here, so the predicate could otherwise miscompute a stale arm.
+        _ndSyncMlGate(_ndGateToken, false, _ndBridgeAudio());
+        _inputLost = false;
+        _unbindStreamHealth();
+        _healthTrack = null;
         stopLevelMeter();
         stopBridgeLevelMeter();
         if (detectInterval) { clearInterval(detectInterval); detectInterval = null; }
@@ -3215,7 +4716,7 @@ function createNoteDetector(options = {}) {
         // Bridge path doesn't own the JUCE engine — leave audio
         // running for the Audio Plugins panel / other features. Drop
         // the cached preload reference and the flag so a subsequent
-        // enable re-resolves window.slopsmithDesktop fresh.
+        // enable re-resolves window.feedBackDesktop fresh.
         usingDesktopBridge = false;
         usingNativeFrames = false;
         bridgeDesktop = null;
@@ -3558,6 +5059,40 @@ function createNoteDetector(options = {}) {
 
     // ── Frame processing ──────────────────────────────────────────────
     async function processFrame(buffer) {
+        // Append to the rolling raw-audio buffer for the bass miss rescue
+        // (checkMisses). Bass only — guitar's higher fundamentals resolve in
+        // the short window, so it doesn't need (or pay for) this.
+        if (currentArrangement === 'bass' && buffer && buffer.length) {
+            const keep = Math.min(_RESCUE_BUF_MAX, _rescueBuf.length + buffer.length);
+            const nb = new Float32Array(keep);
+            const fromBuf = Math.min(buffer.length, keep);
+            nb.set(buffer.subarray(buffer.length - fromBuf), keep - fromBuf);
+            const remain = keep - fromBuf;
+            if (remain > 0) nb.set(_rescueBuf.subarray(_rescueBuf.length - remain), 0);
+            _rescueBuf = nb;
+            if (hw && hw.getTime) _rescueBufEndT = hw.getTime();
+        }
+        // Record the per-frame input level into the level-history time series so
+        // the silence gate ("was the player silent here") works on the BROWSER
+        // path too (it was desktop-only — fed from the engine's level callback).
+        // Without this, a stretch where the player stopped playing is
+        // indistinguishable from a low-bass detection gap downstream. Same rms*5
+        // scaling + 0.02 threshold the desktop path uses; skip on the bridge
+        // path (its level callback already records). Pruning / backward-jump
+        // reset mirror the desktop block.
+        if (!usingDesktopBridge && buffer && buffer.length && hw && typeof hw.getTime === 'function') {
+            let sum = 0;
+            for (let i = 0; i < buffer.length; i++) sum += buffer[i] * buffer[i];
+            const lvl = Math.min(1, Math.max(0, Math.sqrt(sum / buffer.length) * 5));
+            const avO = (hw.getAvOffset ? hw.getAvOffset() / 1000 : 0);
+            const songT = hw.getTime() + avO;
+            const last = _ndLevelSamples.length ? _ndLevelSamples[_ndLevelSamples.length - 1].songT : -Infinity;
+            if (songT < last - 0.05) _ndLevelSamples.length = 0;   // seek / drill-wrap → reset
+            _ndLevelSamples.push({ songT, level: lvl });
+            const cutoff = songT - _ND_LEVEL_HISTORY_S;
+            while (_ndLevelSamples.length > 0 && _ndLevelSamples[0].songT < cutoff) _ndLevelSamples.shift();
+            while (_ndLevelSamples.length > 240) _ndLevelSamples.shift();
+        }
         let result;
         let detectorUsed;
         // Capture the session generation at frame start. disable()
@@ -3940,12 +5475,132 @@ function createNoteDetector(options = {}) {
             // hit is not gated on a moving target.
             pitchThresholdCents: Number.isFinite(extra.pitchThresholdCents)
                 ? extra.pitchThresholdCents : pitchHitThreshold,
+            // Same widened-window signal drives the clean *pitch* skip: an
+            // intentionally off-chart bend/slide/harmonic must not be graded
+            // looseReason:'pitch'. Clean timing still applies.
+            pitchWindowWidened: Number.isFinite(extra.pitchThresholdCents),
+            cleanTimingThresholdMs: cleanTimingThreshold * 1000,
+            cleanPitchThresholdCents: cleanPitchThreshold,
             hitStrings: extra.hitStrings,
             totalStrings: extra.totalStrings,
             score: extra.score,
             monophonicDetected: extra.monophonicDetected,
             lateGraceMs: extra.lateGraceMs,
         });
+    }
+
+    // Bass long-window rescue: a bass single note about to retire as a miss is
+    // re-checked on a 16384-pt window CENTERED on its expected chart time, which
+    // resolves the low fundamental the live 4096-pt frame can't. Scans
+    // center-outward ±160 ms (the live audio path drifts vs the chart stamp) and
+    // only accepts the EXPECTED pitch, so it never admits a wrong note. Returns
+    // a matched judgment on rescue, else null. Bass-only. See _RESCUE_WIN.
+    function _tryBassRescue(cn, noteTime, expectedMidi) {
+        if (currentArrangement !== 'bass' || _rescueBuf.length < _RESCUE_WIN) return null;
+        const sr = audioCtx ? audioCtx.sampleRate : bridgeSampleRate;
+        if (!(sr > 0) || !Number.isFinite(expectedMidi)) return null;
+        _rescueCalls++;
+        const avOffsetSec = (hw.getAvOffset ? hw.getAvOffset() / 1000 : 0);
+        // The note's audio sits at hw time = noteTime - avOffset + latency
+        // (inverse of the match clock t = hwTime + avOffset - latency).
+        const noteHwTime = noteTime - avOffsetSec + latencyOffset;
+        const samplesBack = Math.round((_rescueBufEndT - noteHwTime) * sr);
+        const center = _rescueBuf.length - samplesBack;
+        // Scan CENTER-OUTWARD (0, +STEP, -STEP, …) and take the first hit; on a
+        // repeated note center-outward prefers the on-time instance. ±160 ms in
+        // 80 ms steps → 5 windows (0, ±80, ±160); the 340 ms windows overlap by
+        // ~260 ms so a mis-timed played note is still caught.
+        const SEARCH = Math.round(0.16 * sr);
+        const STEP = Math.round(0.08 * sr);
+        const maxK = Math.floor(SEARCH / STEP);
+        // Cheap early-out: the 340 ms center window catches any note in ±160 ms
+        // range, so if the center has essentially no band energy the note wasn't
+        // played here — skip the remaining 16384-pt FFTs. Floor sits below the
+        // 0.015 hit gate so a bleed-masked real miss is never skipped.
+        const _RESCUE_SILENT_BAND = 0.008;
+        let r = null;
+        for (let k = 0; k <= maxK && !r; k++) {
+            for (const d of (k === 0 ? [0] : [k * STEP, -k * STEP])) {
+                const start = center + d - (_RESCUE_WIN >> 1);
+                if (start < 0 || start + _RESCUE_WIN > _rescueBuf.length) continue;
+                const win = _rescueBuf.subarray(start, start + _RESCUE_WIN);
+                _rescueWindows++;
+                const cand = _ndConstraintCheckString(
+                    win, sr, cn.s, cn.f, currentArrangement, currentStringCount,
+                    tuningOffsets, capo, _ND_VERIFY_PITCH_CENTS_BASS, 0.015
+                );
+                if (cand && cand.hit) { r = cand; break; }
+                // After the center window, bail the whole scan if silent.
+                if (k === 0 && cand && cand.bandEnergy < _RESCUE_SILENT_BAND) {
+                    _rescueSkippedSilent++;
+                    return null;
+                }
+            }
+        }
+        if (!r) return null;
+        _rescueHits++;
+        // Report on-pitch: the 60c band-verify gate is the bass standard; the
+        // tighter pitchHitThreshold is too fine for coarse low bins.
+        const detMidi = Number.isFinite(r.centsError) ? expectedMidi + r.centsError / 100 : expectedMidi;
+        return makeMatchedJudgment(cn, noteTime, noteTime, expectedMidi, detMidi, 1, { pitchError: 0, rescued: true });
+    }
+
+    // Single-FFT miss analysis for a CONCEDED bass miss: read the 16384-pt
+    // rescue window ONCE and derive all three coaching signals — per-string
+    // energy (wrong-string / ambient), mute-fail (open string rang instead of
+    // the fretted note), and note-presence (the expected note's harmonic comb
+    // is there → the player DID play it, the detector just dropped it). Firing
+    // three separate 16384-pt FFTs per miss starved the render loop (the
+    // highway-stutter regression), so they share one FFT. Bass only.
+    function _missAnalysisAtNote(chartNote, noteTime) {
+        const blank = { stringEnergy: null, muteFail: false, presenceComb: 0 };
+        if (currentArrangement !== 'bass' || _rescueBuf.length < _RESCUE_WIN) return blank;
+        const sr = audioCtx ? audioCtx.sampleRate : bridgeSampleRate;
+        if (!(sr > 0)) return blank;
+        const avOffsetSec = (hw.getAvOffset ? hw.getAvOffset() / 1000 : 0);
+        const noteHwTime = noteTime - avOffsetSec + latencyOffset;
+        const samplesBack = Math.round((_rescueBufEndT - noteHwTime) * sr);
+        const center = _rescueBuf.length - samplesBack;
+        const start = center - (_RESCUE_WIN >> 1);
+        if (start < 0 || start + _RESCUE_WIN > _rescueBuf.length) return blank;
+        const win = _rescueBuf.subarray(start, start + _RESCUE_WIN);
+        try {
+            const { magnitudes, binHz } = _ndFftMagnitude(win, sr);   // the ONE FFT
+            const total = _ndTotalEnergy(magnitudes);
+            // Per-string energy — the wrong-string / ambient signal on a miss.
+            const stringEnergy = new Array(currentStringCount);
+            for (let s = 0; s < currentStringCount; s++) {
+                const [lo, hi] = _ndStringBandHz(s, currentArrangement, currentStringCount, tuningOffsets, capo);
+                stringEnergy[s] = Math.round(_ndBandEnergy(magnitudes, binHz, lo, hi, total) * 1000) / 1000;
+            }
+            // Charted string's expected pitch + band peak — shared by both checks.
+            const expectedMidi = _ndMidiFromStringFret(chartNote.s, chartNote.f, currentArrangement, currentStringCount, tuningOffsets, capo);
+            const expHz = 440 * Math.pow(2, (expectedMidi - 69) / 12);
+            const [loHz, hiHz] = _ndStringBandHz(chartNote.s, currentArrangement, currentStringCount, tuningOffsets, capo);
+            const loBin = Math.max(0, Math.floor(loHz / binHz));
+            const hiBin = Math.min(magnitudes.length - 1, Math.ceil(hiHz / binHz));
+            let bandPk = 0;
+            for (let k = loBin; k <= hiBin; k++) if (magnitudes[k] > bandPk) bandPk = magnitudes[k];
+            // Mute-fail (fretted notes only): did the open string ring instead?
+            let muteFail = false;
+            if (Number.isFinite(chartNote.f) && chartNote.f > 0) {
+                const openMidi = _ndMidiFromStringFret(chartNote.s, 0, currentArrangement, currentStringCount, tuningOffsets, capo);
+                const openHz = 440 * Math.pow(2, (openMidi - 69) / 12);
+                muteFail = _ndDetectMuteFail(magnitudes, binHz, expHz, openHz, bandPk);
+            }
+            // Presence: was the expected note actually there (player played it)?
+            const presenceComb = _ndHarmonicCombCount(magnitudes, binHz, expHz, bandPk);
+            return { stringEnergy, muteFail, presenceComb };
+        } catch (_) { return blank; }
+    }
+
+    // Was the player SILENT at a missed note's time (stopped / didn't play),
+    // vs the detector's low-string blind spot (string ringing, pitch unresolved)?
+    // Level samples are in visual time (songT = getTime + avOffset); the note's
+    // audio time maps to visual time + latencyOffset. true/false, or null if no
+    // level telemetry covers the window.
+    function _wasSilentAtNote(noteTime) {
+        return _ndIsSilentWindow(_ndLevelSamples, noteTime + latencyOffset, _ND_LEVEL_WIN_HALF, _ND_SILENCE_THRESHOLD);
     }
 
     function makeMissJudgment(cn, noteTime, t, expectedMidi, extra = {}) {
@@ -3999,6 +5654,7 @@ function createNoteDetector(options = {}) {
         const isChord = !!judgment.chord;
         if (judgment.hit) {
             (isChord ? _diagChords : _diagSingles).hits++;
+            if (judgment.clean === false) _diagClean.loose++; else _diagClean.clean++;
         } else {
             (isChord ? _diagChords : _diagSingles).misses++;
             if (isChord) {
@@ -4056,6 +5712,8 @@ function createNoteDetector(options = {}) {
             f:   Number.isInteger(nn.f) ? nn.f : null,
             sus: Number.isFinite(nn.sus) ? +(+nn.sus).toFixed(3) : 0,
             hit:   !!judgment.hit,
+            clean: !!judgment.clean,
+            lr:  judgment.looseReason || undefined,   // 'timing' | 'pitch' | 'both' on a loose hit
             chord: !!judgment.chord,
             ts:  judgment.timingState || null,
             ps:  judgment.pitchState  || null,
@@ -4068,6 +5726,13 @@ function createNoteDetector(options = {}) {
             tt:  Number.isFinite(judgment.totalStrings) ? judgment.totalStrings : undefined,
             sc:  Number.isFinite(judgment.score) ? +judgment.score.toFixed(3) : undefined,
             tf:  _diagTechFlags(nn),
+            // Conceded-miss attribution (coaching): mute-fail (open string rang
+            // instead of the fret), note-present + comb count (player played it,
+            // detector dropped it → tool miss vs flub), silent (stopped here).
+            mf:  judgment.muteFail ? true : undefined,
+            np:  judgment.notePresent ? true : undefined,
+            nc:  Number.isFinite(judgment.presenceComb) ? judgment.presenceComb : undefined,
+            sil: judgment.silent ? true : undefined,
         };
         if (_diagEvents.length < _DIAG_EVENT_CAP) {
             _diagEvents.push(eventObj);
@@ -4129,11 +5794,39 @@ function createNoteDetector(options = {}) {
         for (const k of Object.keys(_diagBreakdown)) _diagBreakdown[k] = 0;
         _diagSingles.hits = 0; _diagSingles.misses = 0;
         _diagChords.hits  = 0; _diagChords.misses  = 0;
+        _diagClean.clean = 0; _diagClean.loose = 0;
         for (const slot of _diagPerString) { slot.hits = 0; slot.misses = 0; }
         _diagTimingErrors.length = 0;
         _diagTimingErrorsHits.length = 0;
         _diagPitchErrors.length  = 0;
         _diagEvents.length       = 0;
+        _ndDrainStats.dropUnknownId = 0;
+        _ndDrainStats.suppressedRedelivery = 0;
+        _ndDrainStats.maxBatch = 0;
+    }
+
+    // Has this key already been COUNTED into hits/misses?
+    //
+    // noteResults cannot answer this on its own: the gc interval prunes it for
+    // memory (entries more than 5 s behind the playhead, once it passes 500),
+    // so on the engine path a pruned entry silently disarms the drain's
+    // double-count guard. The engine re-delivers old notes routinely — any
+    // setChart un-finalizes the ENTIRE chart (NoteVerifier::setChart), so every
+    // note behind the playhead re-finalizes and comes back in one uncapped
+    // drain — and a mid-song setChart is not rare: the detect loop re-pushes
+    // whenever _ndChartSignature() changes, which includes the timing/pitch
+    // tolerance sliders. Result: nudge a slider mid-song and the whole chart
+    // behind you scores a second time.
+    //
+    // _scoreLedger carries one entry per counted judgment under the SAME key and
+    // is never GC'd, so it is the authority. Check both: the ledger skips a
+    // judgment with no derivable note time, which noteResults still holds.
+    //
+    // The browser path's own noteResults.has() guards don't need this —
+    // checkMisses only scans back ~2.2 s (scanStartT), well inside the GC's 5 s
+    // horizon, so it never revisits a pruned note.
+    function _ndAlreadyCounted(key) {
+        return noteResults.has(key) || _scoreLedger.has(key);
     }
 
     function recordJudgment(key, judgment, { count = true, emit = true } = {}) {
@@ -4181,6 +5874,8 @@ function createNoteDetector(options = {}) {
                     dispatchFx({ fxType: 'milestone', streak, mult: multiplier });
                 }
                 updateSectionStat('hit');
+                // A hit breaks the contiguous-miss run the auto-drill watches.
+                _autoDrillMissStreak = 0;
             } else {
                 const lostStreak = streak;
                 misses++;
@@ -4192,6 +5887,15 @@ function createNoteDetector(options = {}) {
                 }
                 multiplier = 1;
                 updateSectionStat('miss');
+                // Grow the contiguous-miss run and, at the threshold, drop into a
+                // drill on the fluffed passage (auto-drill). Track the run's
+                // chart-time span so the drill targets exactly those notes.
+                _autoDrillMissStreak++;
+                if (Number.isFinite(judgment.noteTime)) {
+                    if (_autoDrillMissStreak === 1) _autoDrillFirstMissT = judgment.noteTime;
+                    _autoDrillLastMissT = judgment.noteTime;
+                }
+                _maybeAutoDrill();
             }
             // Mirror to drill counters. Independent state — global
             // session score is unaffected by iteration boundaries.
@@ -4205,6 +5909,22 @@ function createNoteDetector(options = {}) {
                     drillIterStreak = 0;
                 }
                 drillDirty = true;
+            }
+            // Record this counted judgment in the position-aware ledger so a
+            // backward reposition can rebuild the score (see _scoreLedger /
+            // _recomputeScoreToPosition). Use the chart-note time — noteTime is
+            // populated on every chart-path judgment and the external/contained
+            // paths pass it explicitly; chartNote.t is the fallback. A judgment
+            // with no derivable time (shouldn't happen) is simply not ledgered,
+            // so it can't be rolled back — better than poisoning the ledger with
+            // NaN and dropping a survivor on every recompute.
+            const _ledgerT = Number.isFinite(judgment && judgment.noteTime)
+                ? judgment.noteTime
+                : (judgment && judgment.chartNote && Number.isFinite(judgment.chartNote.t))
+                    ? judgment.chartNote.t
+                    : NaN;
+            if (Number.isFinite(_ledgerT)) {
+                _scoreLedger.set(key, { t: _ledgerT, hit: !!judgment.hit, chord: !!judgment.chord });
             }
         }
         if (emit) dispatchJudgment(judgment);
@@ -4298,8 +6018,8 @@ function createNoteDetector(options = {}) {
         // The single-note path below is gated on detectedMidi >= 0 and
         // skips itself when detection wasn't confident.
 
-        const notes = hw.getNotes();
-        const chords = hw.getChords();
+        const notes = _ndChartNotes();
+        const chords = _ndChartChords();
 
         // Timing-free verify target. Run it AFTER snapshotting t / notes /
         // chords above so the awaited scoreChord IPC (bridge path) can't shift
@@ -4898,9 +6618,29 @@ function createNoteDetector(options = {}) {
         // this renderer-side retire scan is superseded. The browser path —
         // and any desktop session on a downlevel addon — still relies on it.
         if (_ndUsingEngineVerifier) return;
+        // Reset the per-tick rescue-FFT budget (see _RESCUE_WINDOWS_PER_TICK).
+        // checkNote spends against this; once exhausted, further conceded bass
+        // misses this tick retire as plain misses instead of running FFTs.
+        let rescueWinBudget = _RESCUE_WINDOWS_PER_TICK;
         const avOffsetSec = (hw.getAvOffset ? hw.getAvOffset() / 1000 : 0);
         const t = hw.getTime() + avOffsetSec - latencyOffset;
         const tolerance = timingTolerance;
+        // Backward seek / restart: the playhead jumped back, so the user is
+        // replaying a section (flubbed the intro, backed up, played it clean) or
+        // a drill A-B loop wrapped. Re-open every note at/after the new playhead
+        // — otherwise the first pass's verdicts stick and the replay never
+        // re-scores (the note stays a hotspot the second time through). Seeking
+        // back to the start clears everything → a clean fresh attempt. Decision
+        // is the pure, tested _ndKeysToReopenOnSeek.
+        for (const key of _ndKeysToReopenOnSeek(_ndLastMissScanT, t, tolerance, noteResults.keys())) {
+            noteResults.delete(key);
+            _susActiveUntil.delete(key);
+            // Mirror _recomputeScoreToPosition: drop the chord voicing-rescue
+            // cache too, so a reopened chord can't be rescued on the replay by a
+            // stale voicingHit:true from the first pass through this section.
+            _chordLastResult.delete(key);
+        }
+        _ndLastMissScanT = t;
         const missDeadline = t - tolerance * 2;
         // Mirror matchNotes' sus-late-grace policy. Without this, a sus
         // note whose match window matchNotes is willing to extend gets
@@ -4909,8 +6649,8 @@ function createNoteDetector(options = {}) {
         // hit. Cap matches matchNotes (kept loosely in sync via the
         // same constant pattern so both paths shift together).
         const MAX_SUS_LATE_GRACE = 1.0;
-        const notes = hw.getNotes();
-        const chords = hw.getChords();
+        const notes = _ndChartNotes();
+        const chords = _ndChartChords();
 
         // Pass the full chart-note object (not just {s, f}) so the miss
         // judgment carries `sus` and technique flags through to the
@@ -4930,6 +6670,22 @@ function createNoteDetector(options = {}) {
                 const expectedMidi = _ndMidiFromStringFret(
                     chartNote.s, chartNote.f, currentArrangement, currentStringCount, tuningOffsets, capo
                 );
+                // Bass long-window rescue before conceding: re-check the note's
+                // pitch on a 16384-pt window centered on its expected time. A
+                // correctly-played low note the live frame couldn't resolve is
+                // credited here instead of retiring as a miss. Skipped once the
+                // per-tick FFT budget is spent (batch retire) — the miss still
+                // retires, just without the additive rescue upgrade.
+                let rescued = null;
+                if (rescueWinBudget > 0) {
+                    const winBefore = _rescueWindows;
+                    rescued = _tryBassRescue(chartNote, noteTime, expectedMidi);
+                    rescueWinBudget -= (_rescueWindows - winBefore);
+                }
+                if (rescued) {
+                    _ndVerifyFailSnap.delete(key);
+                    recordJudgment(key, rescued);
+                } else {
                 const snap = _ndVerifyFailSnap.get(key);
                 _ndLogVerifierRejectOnce(key, {
                     reason: snap ? 'STRING_VERIFY_FAIL' : 'RETIRE_NO_MATCH',
@@ -4942,10 +6698,26 @@ function createNoteDetector(options = {}) {
                         : null,
                 });
                 _ndVerifyFailSnap.delete(key);
-                recordJudgment(
-                    key,
-                    makeMissJudgment(chartNote, noteTime, t, expectedMidi)
-                );
+                const missJudgment = makeMissJudgment(chartNote, noteTime, t, expectedMidi);
+                // ONE FFT of the note's rescue window feeds all three signals
+                // coaching reads on a miss: per-string energy (wrong-string /
+                // ambient), mute-fail (open string rang instead of the fret),
+                // and note-presence (player played it → detector blind-spot).
+                // Behind the same per-tick budget as the rescue above; under a
+                // batch retire the miss simply lands with no attribution.
+                let an = { stringEnergy: null, muteFail: false, presenceComb: 0 };
+                if (rescueWinBudget > 0) {
+                    an = _missAnalysisAtNote(chartNote, noteTime);
+                    rescueWinBudget -= 1;
+                }
+                if (an.stringEnergy) missJudgment.stringEnergy = an.stringEnergy;
+                if (an.muteFail) missJudgment.muteFail = true;
+                if (an.presenceComb >= _ND_PRESENCE_MIN_COMB) missJudgment.notePresent = true;
+                if (an.presenceComb > 0) missJudgment.presenceComb = an.presenceComb;
+                // Player silent here (stopped / didn't play) vs blind-spot.
+                if (_wasSilentAtNote(noteTime) === true) missJudgment.silent = true;
+                recordJudgment(key, missJudgment);
+                }
             }
         };
 
@@ -5624,6 +7396,9 @@ function createNoteDetector(options = {}) {
             signal: null,
             notes: {},
             allStrings: _calWizardDefaultAllStringsState(),
+            // Standalone instrument preset chosen in the note-detection step
+            // (4/5/6-string bass, 6/7/8-string guitar); null = auto from song.
+            selectedInstrumentConfig: null,
             timing: null,
             recommended: { inputGain: null, latencyOffset: null, reasons: {} },
             applyChecked: { inputGain: true, latencyOffset: true },
@@ -5669,27 +7444,28 @@ function createNoteDetector(options = {}) {
         return 'good';
     }
 
-    function _calWizardRecommendInputGain(signalStatus, currentGain, signalAvg) {
-        const g = Number.isFinite(currentGain) ? currentGain : 1;
-        if (signalStatus === 'too_low' && g < 5) {
-            const target = Math.min(5, Math.max(1.1, g * 1.2));
-            if (target > g + 0.04) {
-                return {
-                    value: +target.toFixed(2),
-                    reason: `Signal averaged ${Math.round(signalAvg || 0)}% — a modest gain boost may help note detection.`,
-                };
-            }
-        }
-        if (signalStatus === 'too_hot' && g > 1) {
-            const target = Math.max(1, g * 0.85);
-            if (target < g - 0.04) {
-                return {
-                    value: +target.toFixed(2),
-                    reason: 'Signal is hot — lowering input gain reduces clipping risk.',
-                };
-            }
-        }
-        return null;
+    // TARGET-BASED input normalization (replaces the old relative ±nudge): set the
+    // gain so the player's HARDEST playing peaks at CAL_TARGET_PEAK (-12 dBFS), so
+    // every instrument — quiet passive or hot active — lands at the SAME level and
+    // the rig_builder amps stay clean. `signalPeakPct` is the captured peak as a %
+    // of full scale; `measuredAtGain` is the gain it was captured at (1.0 on desktop
+    // where the signal step forces the engine to unity, else the current web gain),
+    // divided out to recover the raw peak before solving for the target.
+    function _calWizardRecommendInputGain(signalStatus, currentGain, signalAvg, signalPeakPct, measuredAtGain) {
+        // The measurement basis must be a known positive gain. A null/invalid
+        // value means we couldn't establish it (e.g. on the desktop engine path
+        // the unity-set failed), so DON'T recommend — dividing the peak by an
+        // assumed `1` (or the unrelated web gain) would yield a wrong calibration.
+        if (!(Number.isFinite(measuredAtGain) && measuredAtGain > 0)) return null;
+        const measGain = measuredAtGain;
+        const rawPeak = (Number.isFinite(signalPeakPct) ? signalPeakPct / 100 : 0) / measGain;
+        if (rawPeak < 0.02) return null;   // no real signal captured — don't recommend
+        const target = Math.max(0.1, Math.min(5, CAL_TARGET_PEAK / rawPeak));
+        const pct = Math.round(rawPeak * 100);
+        return {
+            value: +target.toFixed(2),
+            reason: `Hardest playing peaked at ~${pct}% of full scale — set input to ${target.toFixed(2)}× so it lands near −12 dBFS (keeps the amps clean and matches other instruments).`,
+        };
     }
 
     function _calWizardRecommendLatency(medianMs, currentLatencyS) {
@@ -5709,7 +7485,7 @@ function createNoteDetector(options = {}) {
         const rec = { inputGain: null, latencyOffset: null, reasons: {} };
         if (wiz && wiz.signal) {
             const g = _calWizardRecommendInputGain(
-                wiz.signal.status, inputGain, wiz.signal.avgPct);
+                wiz.signal.status, inputGain, wiz.signal.avgPct, wiz.signal.peakPct, wiz._measuredAtGain);
             if (g) {
                 rec.inputGain = g.value;
                 rec.reasons.inputGain = g.reason;
@@ -5824,8 +7600,15 @@ function createNoteDetector(options = {}) {
             };
             const label = _calWizardSignalStatusDisplay(wiz.signal.status);
             let extra = '';
-            const gRec = _calWizardRecommendInputGain(wiz.signal.status, inputGain, avg);
+            const gRec = _calWizardRecommendInputGain(wiz.signal.status, inputGain, avg, peak, wiz._measuredAtGain);
             if (gRec) extra = `<div class="text-gray-400 mt-1">Suggested input gain: ${gRec.value}x</div>`;
+            // We forced the engine to unity to measure the raw peak. Don't leave it
+            // there — on the engine path, drop it to the just-computed target now, so
+            // whether the user applies (this becomes the calibration) or cancels, the
+            // engine sits at a safe level instead of hot at unity. (No-op without a
+            // recommendation, e.g. no signal captured; the host still re-asserts its
+            // preset gain on the next tone load.)
+            if (gRec && wiz._onEnginePath) _ndSetEngineGain(gRec.value);
             _calWizardSetAutoStatus(
                 `<span class="text-green-300/90">Captured:</span> avg ${avg}% · peak ${peak}% · <span class="font-semibold">${label}</span>${extra}`);
             _calWizardBuildSafeRecommendations(wiz, getCalibrationSnapshot());
@@ -5866,6 +7649,10 @@ function createNoteDetector(options = {}) {
         wiz.autoCapture = { kind, phase: 'countdown', left };
         const tick = () => {
             if (!_calWizardState || _calWizardState !== wiz) return;
+            // Keep the live counter on autoCapture so the per-string row cells
+            // (rendered by _calWizardRefreshLive) can show the same countdown
+            // inline, next to the Check button the user just pressed.
+            if (wiz.autoCapture) wiz.autoCapture.left = left;
             _calWizardSetAutoStatus(`<span class="text-cyan-300/90">Get ready…</span> <span class="text-2xl font-bold text-white">${left}</span>`);
             if (left <= 0) {
                 _calWizardStopAutoCapture();
@@ -5904,6 +7691,17 @@ function createNoteDetector(options = {}) {
         }
         const noiseFloor = (wiz.noise && wiz.noise.avgPct) || 3;
         const trigger = noiseFloor + 8;
+        // Measure at UNITY engine gain so the captured peak is the RAW input (the
+        // engine meter is post-gain). Record whether we're on the desktop engine
+        // path so a *failed* unity-set isn't mis-measured against the web gain
+        // (which isn't in the engine signal path). On the engine path: force unity
+        // and record 1.0 (or null if it didn't take → the recommendation bails).
+        // On the browser path: no engine bridge, so the peak reflects the current
+        // web gain (`inputGain`), which the recommendation divides back out.
+        wiz._onEnginePath = !!_ndResolveAudioBridge();
+        wiz._measuredAtGain = wiz._onEnginePath
+            ? (_ndSetEngineGain(1.0) ? 1.0 : null)
+            : inputGain;
         _calWizardBeginCountdownThen('signal', 3, () => {
             _calWizardStopAutoCapture();
             const samples = [];
@@ -5951,21 +7749,39 @@ function createNoteDetector(options = {}) {
         let info = null;
         try { info = (hw && hw.getSongInfo) ? hw.getSongInfo() : null; } catch (_) {}
         const hasTuning = !!(info && Array.isArray(info.tuning) && info.tuning.length > 0);
-        // No real song tuning (onboarding standalone): _syncChartStateFromHw just
-        // reset currentArrangement to 'guitar', so honor the launchCalibration
-        // override instead of silently calibrating guitar for a bass request.
-        const forced = !hasTuning && _calWizardForceArrangement;
-        const arrangement = forced
-            ? _calWizardForceArrangement
-            : (currentArrangement || 'guitar');
-        // When forcing a standalone arrangement with no host chart, _syncChartStateFromHw
-        // left currentStringCount at the guitar default (6); pick the arrangement's own
-        // default so a bass calibration shows 4 strings, not 6 (two of them blank).
-        let stringCount = (Number.isFinite(currentStringCount) && currentStringCount > 0)
-            ? currentStringCount : 6;
-        if (forced && _calWizardForceArrangement === 'bass') stringCount = 4;
+        // No real song tuning (onboarding standalone). Priority for what to
+        // calibrate: (1) the user's explicit instrument-config dropdown, then
+        // (2) the launchCalibration() arrangement override, else (3) the
+        // guitar default. _syncChartStateFromHw just reset currentArrangement
+        // to 'guitar', so without these overrides a bass/extended-range player
+        // would silently calibrate a 6-string guitar.
+        const cfgId = _calWizardState && _calWizardState.selectedInstrumentConfig;
+        const cfg = (!hasTuning && cfgId)
+            ? _CAL_WIZARD_INSTRUMENT_CONFIGS.find((c) => c.id === cfgId)
+            : null;
+        const forced = !hasTuning && !cfg && _calWizardForceArrangement;
+        let arrangement;
+        let stringCount;
+        if (cfg) {
+            arrangement = cfg.arrangement;
+            stringCount = cfg.stringCount;
+        } else {
+            arrangement = forced
+                ? _calWizardForceArrangement
+                : (currentArrangement || 'guitar');
+            // When forcing a standalone arrangement with no host chart,
+            // _syncChartStateFromHw left currentStringCount at the guitar
+            // default (6); pick the arrangement's own default so a bass
+            // calibration shows 4 strings, not 6 (two of them blank).
+            stringCount = (Number.isFinite(currentStringCount) && currentStringCount > 0)
+                ? currentStringCount : 6;
+            if (forced && _calWizardForceArrangement === 'bass') stringCount = 4;
+        }
         const offsets = Array.isArray(tuningOffsets) ? tuningOffsets : [0, 0, 0, 0, 0, 0];
-        return { hasTuning, arrangement, stringCount, offsets };
+        // `preset` is the standalone instrument the user picked (or null). When
+        // set we know the real open-string notes even with no song loaded, so
+        // labels should show them instead of the generic Low E / Open A.
+        return { hasTuning, arrangement, stringCount, offsets, preset: cfg || null };
     }
 
     function _calWizardOpenStringMidi(stringIndex, ctx) {
@@ -6011,6 +7827,13 @@ function createNoteDetector(options = {}) {
         const mode = (opts && opts.mode === 'all') ? 'all' : 'quick';
         const ctx = _calWizardResolveNoteCheckContext();
         const { hasTuning, stringCount } = ctx;
+        // Always name the target note so the player knows exactly what to play
+        // (tester feedback: the generic "Low E / Open A" tests were unclear).
+        // We always resolve a concrete expectedMidi below — from the song tuning,
+        // a chosen standalone preset, or the standard-tuning fallback — so the
+        // label can always show it. An extended-range player who hasn't loaded a
+        // song still sees the standard-tuning note and can pick a preset to refine.
+        const showNote = true;
         if (mode === 'all') {
             const specs = [];
             for (let s = 0; s < stringCount; s++) {
@@ -6019,7 +7842,7 @@ function createNoteDetector(options = {}) {
                 const expectedNote = _ndMidiToName(expectedMidi);
                 specs.push({
                     id: 'openS' + s,
-                    label: _calWizardOpenStringLabel(s, stringCount, expectedNote, hasTuning),
+                    label: _calWizardOpenStringLabel(s, stringCount, expectedNote, showNote),
                     expectedMidi,
                     expectedNote,
                     string: s,
@@ -6035,8 +7858,8 @@ function createNoteDetector(options = {}) {
             if (!Number.isFinite(expectedMidi)) expectedMidi = def.fallbackMidi;
             const expectedNote = _ndMidiToName(expectedMidi);
             const label = def.string === 0
-                ? (hasTuning ? `Open low string (${expectedNote})` : def.fallbackLabel)
-                : (hasTuning ? `Open 2nd string (${expectedNote})` : def.fallbackLabel);
+                ? (showNote ? `Open low string (${expectedNote})` : def.fallbackLabel)
+                : (showNote ? `Open 2nd string (${expectedNote})` : def.fallbackLabel);
             specs.push({
                 id: def.id,
                 label,
@@ -6064,6 +7887,45 @@ function createNoteDetector(options = {}) {
         if (hit) return hit;
         const all = _calWizardResolveNoteChecks({ mode: 'all' });
         return all.find((n) => n.id === noteId) || null;
+    }
+
+    // The open strings shown (and run) in the advanced panel: every open string
+    // EXCEPT the ones the quick Open low / Open 2nd checks above already cover.
+    // Shared by the render and the Run-All sweep so the run only ever targets
+    // strings that have a visible row (with its own inline countdown/result).
+    function _calWizardResolveAdvancedStringChecks() {
+        const quickStrings = new Set(_calWizardResolveNoteChecks({ mode: 'quick' }).map((s) => s.string));
+        return _calWizardResolveNoteChecks({ mode: 'all' }).filter((s) => !quickStrings.has(s.string));
+    }
+
+    // Result-cell colour + text for one open-string check, shared by the static
+    // render and the live per-row refresh so a row reads the same either way.
+    function _calWizardNoteResultParts(spec) {
+        const wiz = _calWizardState;
+        const r = wiz && wiz.notes ? wiz.notes[spec.id] : null;
+        if (r && r.ok) {
+            return { cls: 'text-green-300/90', txt: `OK — heard ${r.heardNote} (${r.confidencePct}%)` };
+        }
+        if (r) {
+            return { cls: 'text-amber-200/90', txt: `Failed — expected ${r.expectedNote || spec.expectedNote}` };
+        }
+        return { cls: 'text-gray-500', txt: `Expected ${spec.expectedNote}` };
+    }
+
+    // The open-string check (if any) currently counting down or listening, so
+    // its inline row cell shows live status instead of the stored result. The
+    // countdown autoCapture encodes the note id in `kind` ("note_<id>"); the
+    // listening autoCapture carries it on `noteId`.
+    function _calWizardActiveNoteCapture() {
+        const ac = _calWizardState && _calWizardState.autoCapture;
+        if (!ac) return null;
+        if (ac.phase === 'countdown' && typeof ac.kind === 'string' && ac.kind.startsWith('note_')) {
+            return { id: ac.kind.slice(5), phase: 'countdown', left: Number.isFinite(ac.left) ? ac.left : '' };
+        }
+        if (ac.kind === 'note' && ac.noteId) {
+            return { id: ac.noteId, phase: 'listening' };
+        }
+        return null;
     }
 
     // Wizard-only raw pitch readout — bypasses chart-aware detectedDisplayMidi.
@@ -6118,7 +7980,10 @@ function createNoteDetector(options = {}) {
             return;
         }
         _calWizardStopAllStringsRun('restart', { clearMessage: true });
-        const specs = _calWizardResolveNoteChecks({ mode: 'all' });
+        // Sweep only the advanced rows (the two lowest strings are covered by
+        // the quick Open low / Open 2nd checks) so every run target has a
+        // visible row to show its countdown/result.
+        const specs = _calWizardResolveAdvancedStringChecks();
         if (!specs.length) return;
         for (const key of Object.keys(wiz.notes)) {
             if (key.startsWith('openS')) delete wiz.notes[key];
@@ -6158,8 +8023,8 @@ function createNoteDetector(options = {}) {
         if (seq.index >= seq.ids.length) {
             seq.running = false;
             seq.complete = true;
-            seq.message = 'All open strings passed.';
-            _calWizardSetAutoStatus('<span class="text-green-300/90">All open strings passed.</span>');
+            seq.message = 'Remaining strings passed.';
+            _calWizardSetAutoStatus('<span class="text-green-300/90">Remaining strings passed.</span>');
             renderCalibrationWizard();
             return true;
         }
@@ -6565,7 +8430,7 @@ function createNoteDetector(options = {}) {
         const applied = wiz.applied;
         const appliedParts = [];
         if (applied && applied.inputGain != null) {
-            appliedParts.push(`Input gain ${_calWizardFmtGain(applied.inputGain)}`);
+            appliedParts.push(`Input gain ${_calWizardFmtGain(applied.inputGain)} — your hardest playing now peaks near −12 dBFS, so amps stay clean`);
         }
         if (applied && applied.latencyOffset != null) {
             appliedParts.push(`Detection delay ${_calWizardFmtLatencyMs(applied.latencyOffset)}`);
@@ -6613,7 +8478,13 @@ function createNoteDetector(options = {}) {
         const rec = wiz.recommended || {};
         if (wiz.applyChecked.inputGain && Number.isFinite(rec.inputGain)) {
             inputGain = Math.max(0.1, Math.min(5, rec.inputGain));
-            if (gainNode) gainNode.gain.value = inputGain;
+            if (gainNode) gainNode.gain.value = inputGain;   // browser analysis path
+            // Desktop: drive the ENGINE input gain — this is the gain that actually
+            // feeds the rig_builder amps + detector and keeps the amps clean (the
+            // web gainNode above only affects browser analysis). Persisted +
+            // re-applied on enable so the calibration survives restarts.
+            engineInputGain = inputGain;
+            _ndApplyEngineGain();
             applied.inputGain = inputGain;
         }
         if (wiz.applyChecked.latencyOffset && Number.isFinite(rec.latencyOffset)) {
@@ -6645,6 +8516,13 @@ function createNoteDetector(options = {}) {
                 if (onCancel) { try { onCancel('error'); } catch (_) { /* isolate */ } }
                 return;
             }
+            // Open AFTER openCalibrationWizard() — its first act is a pre-close
+            // (calibrationWizardClose) that would otherwise drop a ref opened
+            // here. Calibration must measure level / channel / latency on the
+            // device the user just picked in the wizard's audio-source step, so
+            // open the audio-input domain's selected source (ASIO included) — a
+            // selection made since enable() is the one being calibrated.
+            _ndOpenSelectedInputSource(ND_AUDIO_CAL_REQUESTER, 'calibration');
             _calWizardOnDone = onDone;
             _calWizardOnCancel = onCancel;
             // Set the arrangement override AFTER openCalibrationWizard so its
@@ -6693,7 +8571,7 @@ function createNoteDetector(options = {}) {
 
     function _calWizardWizardAudioApi() {
         if (usingDesktopBridge && bridgeDesktop && bridgeDesktop.audio) return bridgeDesktop.audio;
-        const desktop = (typeof window !== 'undefined') ? window.slopsmithDesktop : null;
+        const desktop = (typeof window !== 'undefined') ? window.feedBackDesktop : null;
         return (desktop && desktop.audio) ? desktop.audio : null;
     }
 
@@ -7029,6 +8907,12 @@ function createNoteDetector(options = {}) {
         _calWizardStopAllStringsRun('close');
         _calWizardClearPauseRetries();
         _calWizardStopAutoCapture();
+        // Re-assert the calibrated engine input gain on close (the just-applied
+        // value, or a prior calibration). The signal step already drops the engine
+        // off unity to the measured target right after capture, so a never-calibrated
+        // cancel isn't left hot here; this is the backstop for an applied/prior value.
+        // No-op when never calibrated (engineInputGain == null).
+        _ndApplyEngineGain();
         _calWizardStopTimedPlayAlong('close');
         _calWizardReleaseTuner();
         if (_calWizardTick) {
@@ -7045,6 +8929,13 @@ function createNoteDetector(options = {}) {
         // done, otherwise → cancel. Only when a wizard was actually open (so the
         // open-time pre-close is a no-op).
         if (_calHadWizard) {
+            // Release the transient calibration input-source ref — ONLY on a real
+            // close (a wizard was open). Guarding on _calHadWizard is essential:
+            // openCalibrationWizard() calls this as a pre-close BEFORE the new
+            // wizard's source is opened, and an unguarded close there would wipe
+            // the fresh calibration ref. Live detection (if still enabled) keeps
+            // its own ND_AUDIO_REQUESTER ref, so the device stays open for play.
+            _ndCloseSelectedInputSource(ND_AUDIO_CAL_REQUESTER);
             const onDone = _calWizardOnDone;
             const onCancel = _calWizardOnCancel;
             _calWizardOnDone = null;
@@ -7118,6 +9009,29 @@ function createNoteDetector(options = {}) {
             } else {
                 debugEl.textContent = '';
                 debugEl.classList.add('hidden');
+            }
+        }
+        if (wiz.step === 5) {
+            const rowCells = _calWizardEl.querySelectorAll('.nd-cal-all-row-result');
+            if (rowCells.length) {
+                const active = _calWizardActiveNoteCapture();
+                const byId = {};
+                _calWizardResolveNoteChecks({ mode: 'all' }).forEach((s) => { byId[s.id] = s; });
+                rowCells.forEach((cell) => {
+                    const id = cell.getAttribute('data-note-result');
+                    if (active && active.id === id) {
+                        cell.className = 'nd-cal-all-row-result text-cyan-300/90 text-[10px] text-right shrink-0';
+                        cell.innerHTML = active.phase === 'countdown'
+                            ? `Get ready… <strong class="text-white">${active.left}</strong>`
+                            : 'Listening…';
+                        return;
+                    }
+                    const spec = byId[id];
+                    if (!spec) return;
+                    const res = _calWizardNoteResultParts(spec);
+                    cell.className = `nd-cal-all-row-result ${res.cls} text-[10px] text-right shrink-0`;
+                    cell.textContent = res.txt;
+                });
             }
         }
         const medEl = _calWizardEl.querySelector('.nd-cal-timing-median');
@@ -7262,7 +9176,7 @@ function createNoteDetector(options = {}) {
         } else if (step === 2) {
             html = `
                 <p class="text-gray-300 text-xs mb-2">Tune your guitar using the bottom <strong class="text-gray-200">Tuner</strong> panel.</p>
-                <p class="text-[10px] text-gray-500 mb-2">Open Tuner hides this wizard so you can use the tuner. Tap <strong>Return to Calibration Wizard</strong> when done.</p>
+                <p class="text-[10px] text-gray-500 mb-2">The tuner opens automatically and hides this wizard. Tap <strong>Return to Calibration Wizard</strong> when done — or use <strong>Open Tuner</strong> below to reopen it.</p>
                 <p class="text-[10px] text-amber-200/80">If notes miss often later: retune here before continuing.</p>
                 <button type="button" class="nd-cal-open-tuner w-full mb-2 py-2 bg-dark-600 hover:bg-dark-500 rounded-lg text-xs text-gray-200">Open Tuner</button>
                 <div class="nd-cal-tuner-open-status text-[11px] mb-2 min-h-[1.5rem]"></div>
@@ -7273,7 +9187,7 @@ function createNoteDetector(options = {}) {
                 ${_calWizardDetectBanner(snap)}
                 <p class="text-gray-300 text-xs mb-2">Mute all strings and rest your hands on the strings. The wizard listens automatically after a short countdown.</p>
                 <div class="nd-cal-live-level text-cyan-300/90 text-xs font-mono mb-2">Live: —</div>
-                <div class="nd-cal-auto-status text-[11px] text-gray-400 mb-2 min-h-[2rem]">${nDone
+                <div class="nd-cal-auto-status text-[11px] text-gray-400 mb-2 h-[2.75rem] overflow-y-auto">${nDone
                     ? `Captured: avg ${wiz.noise.avgPct}% · peak ${wiz.noise.peakPct}% · ${_calWizardNoiseStatusDisplay(wiz.noise.status)}`
                     : 'Ready to measure room noise.'}</div>
                 <button type="button" class="nd-cal-start-noise w-full py-2 bg-accent hover:bg-accent-light rounded-lg text-xs font-semibold text-white mb-1">${nDone ? 'Retry Noise Capture' : 'Start Noise Capture'}</button>
@@ -7284,40 +9198,66 @@ function createNoteDetector(options = {}) {
                 ${_calWizardDetectBanner(snap)}
                 <p class="text-gray-300 text-xs mb-2">Play your <strong class="text-gray-200">open low E</strong> at normal playing volume when prompted. Listening starts after the countdown.</p>
                 <div class="nd-cal-live-level text-cyan-300/90 text-xs font-mono mb-2">Live: —</div>
-                <div class="nd-cal-auto-status text-[11px] text-gray-400 mb-2 min-h-[2rem]">${sDone
+                <div class="nd-cal-auto-status text-[11px] text-gray-400 mb-2 h-[2.75rem] overflow-y-auto">${sDone
                     ? `Captured: avg ${wiz.signal.avgPct}% · peak ${wiz.signal.peakPct}% · ${_calWizardSignalStatusDisplay(wiz.signal.status)}`
                     : 'Ready to measure your playing level.'}</div>
                 <button type="button" class="nd-cal-start-signal w-full py-2 bg-accent hover:bg-accent-light rounded-lg text-xs font-semibold text-white mb-1">${sDone ? 'Retry Signal Capture' : 'Start Signal Capture'}</button>
                 <p class="text-[10px] text-gray-500">If <strong>Too low</strong>: raise interface gain or play closer to the mic/DI. If <strong>Too hot</strong>: lower gain to avoid clipping.</p>`;
         } else if (step === 5) {
             const noteSpecs = _calWizardResolveNoteChecks({ mode: 'quick' });
-            const allNoteSpecs = _calWizardResolveNoteChecks({ mode: 'all' });
+            // Standalone (no song): let the player pick their instrument so the
+            // open-string targets cover 5/6-string bass and 7/8-string guitar.
+            const _calCtx = _calWizardResolveNoteCheckContext();
+            const _instrOpts = _CAL_WIZARD_INSTRUMENT_CONFIGS.map((c) =>
+                `<option value="${c.id}"${wiz.selectedInstrumentConfig === c.id ? ' selected' : ''}>${c.label}</option>`
+            ).join('');
+            const instrumentPickerHtml = _calCtx.hasTuning ? '' : `
+                <div class="nd-cal-instrument-picker mb-2 p-2 bg-dark-700 rounded-lg border border-gray-700">
+                    <label class="block text-[11px] text-gray-300 mb-1">Your instrument <span class="text-gray-500">(no song loaded)</span></label>
+                    <select class="nd-cal-instrument-config w-full bg-dark-600 border border-gray-600 rounded px-2 py-1 text-xs text-gray-200">
+                        <option value="">— Auto (6-string guitar) —</option>
+                        ${_instrOpts}
+                    </select>
+                    <p class="text-[9px] text-gray-500 mt-1">Pick a 4/5/6-string bass or 6/7/8-string guitar so the open-string targets match your instrument.</p>
+                </div>`;
             const allStr = wiz.allStrings || _calWizardDefaultAllStringsState();
             const allRunning = !!allStr.running;
             const detailsOpen = !!(allStr.detailsOpen || allStr.running || allStr.complete || allStr.failedId);
             const noteRowHtml = (spec, compact) => {
-                const r = wiz.notes[spec.id];
-                const st = r && r.ok ? 'text-green-300/90' : r ? 'text-amber-200/90' : 'text-gray-500';
-                const txt = r && r.ok
-                    ? `OK — heard ${r.heardNote} (${r.confidencePct}%)`
-                    : r
-                        ? `Failed — expected ${r.expectedNote || spec.expectedNote}`
-                        : `Expected ${spec.expectedNote}`;
+                const res = _calWizardNoteResultParts(spec);
                 const labelCls = compact ? 'text-[10px]' : 'text-xs';
                 return `<div class="flex justify-between py-1 border-b border-gray-700/50 gap-2">
                     <span class="text-gray-300 ${labelCls}">${spec.label}</span>
-                    <span class="${st} text-[10px] text-right shrink-0">${txt}</span></div>`;
+                    <span class="${res.cls} text-[10px] text-right shrink-0">${res.txt}</span></div>`;
             };
             const noteRows = noteSpecs.map((spec) => noteRowHtml(spec, false)).join('');
             const noteButtons = noteSpecs.map((spec) =>
                 `<button type="button" class="nd-cal-check-note w-full py-2 bg-dark-600 hover:bg-dark-500 rounded text-xs text-gray-200 mb-1" data-note="${spec.id}">Check ${spec.label}</button>`
             ).join('');
-            const allRows = allNoteSpecs.map((spec) => noteRowHtml(spec, true)).join('');
             const allBtnDisabled = allRunning ? ' disabled' : '';
             const allBtnDisabledCls = allRunning ? ' opacity-50 cursor-not-allowed' : '';
-            const allButtons = allNoteSpecs.map((spec) => {
-                const n = spec.displayString != null ? spec.displayString : (spec.string + 1);
-                return `<button type="button" class="nd-cal-check-note-all w-full py-1.5 bg-dark-600 hover:bg-dark-500 rounded text-[10px] text-gray-200 mb-1${allBtnDisabledCls}" data-note="${spec.id}"${allBtnDisabled}>Check String ${n}</button>`;
+            // Per-string manual checks: skip the strings the quick Open low / Open
+            // 2nd checks above already cover — they were redundant (tester
+            // feedback). Each remaining string is one compact row: Check button +
+            // label + an inline result/countdown cell so the status is never
+            // scrolled off the bottom (kept live by _calWizardRefreshLive). Run-All
+            // sweeps this same set, so every run target has a visible row.
+            const advancedSpecs = _calWizardResolveAdvancedStringChecks();
+            const active = _calWizardActiveNoteCapture();
+            const allRows = advancedSpecs.map((spec) => {
+                let res;
+                if (active && active.id === spec.id) {
+                    res = active.phase === 'countdown'
+                        ? { cls: 'text-cyan-300/90', txt: `Get ready… ${active.left}` }
+                        : { cls: 'text-cyan-300/90', txt: 'Listening…' };
+                } else {
+                    res = _calWizardNoteResultParts(spec);
+                }
+                return `<div class="flex items-center gap-2 py-1 border-b border-gray-700/50">
+                    <button type="button" class="nd-cal-check-note-all shrink-0 px-3 py-1.5 bg-dark-600 hover:bg-dark-500 rounded text-[10px] text-gray-200${allBtnDisabledCls}" data-note="${spec.id}"${allBtnDisabled}>Check</button>
+                    <span class="text-gray-300 text-[10px] flex-1 min-w-0">${spec.label}</span>
+                    <span class="nd-cal-all-row-result ${res.cls} text-[10px] text-right shrink-0" data-note-result="${spec.id}">${res.txt}</span>
+                </div>`;
             }).join('');
             let seqStatusHtml = '';
             if (allStr.message) {
@@ -7328,7 +9268,7 @@ function createNoteDetector(options = {}) {
                         : 'text-cyan-300/90';
                 seqStatusHtml = `<p class="text-[10px] ${seqCls} mb-2">${allStr.message}</p>`;
             }
-            const runBtnLabel = allRunning ? 'Checking…' : 'Run All-Strings Check';
+            const runBtnLabel = allRunning ? 'Checking…' : 'Check All Remaining Strings';
             const runBtnDisabled = allRunning ? ' disabled' : '';
             const runBtnCls = allRunning ? ' opacity-60 cursor-not-allowed' : '';
             html = `
@@ -7336,18 +9276,18 @@ function createNoteDetector(options = {}) {
                 <p class="text-gray-300 text-xs mb-2">Quick check that Slopsmith hears open strings. This is simpler than Technique Assessment — just confirms basic detection works.</p>
                 <p class="text-[10px] text-gray-500 mb-2">Targets match the current song tuning. Use the same tone and pitch-shift path you will play the song with.</p>
                 <p class="text-[10px] text-gray-500 mb-2">Load a song first for song tuning in the tuner.</p>
-                <div class="nd-cal-heard text-cyan-300/90 text-[10px] font-mono mb-2">Now hearing: —</div>
+                ${instrumentPickerHtml}
+                <div class="nd-cal-heard text-cyan-300/90 text-[10px] font-mono mb-2 h-[2rem] overflow-y-auto">Now hearing: —</div>
                 <div class="nd-cal-pitch-debug text-[9px] text-gray-500 font-mono mb-1 hidden"></div>
-                <div class="nd-cal-auto-status text-[11px] text-gray-400 mb-2 min-h-[1.5rem]">—</div>
+                <div class="nd-cal-auto-status text-[11px] text-gray-400 mb-2 h-[2.75rem] overflow-y-auto">—</div>
                 <div class="mb-2">${noteRows}</div>
                 ${noteButtons}
                 <details class="nd-cal-all-strings mt-3 mb-2"${detailsOpen ? ' open' : ''}>
-                    <summary class="text-sm text-gray-400 cursor-pointer hover:text-gray-200 py-1 select-none">Check all open strings (advanced)</summary>
-                    <p class="text-[10px] text-gray-500 mt-2 mb-2">Optional — verify every open string against song tuning. Not required to continue.</p>
+                    <summary class="text-sm text-gray-400 cursor-pointer hover:text-gray-200 py-1 select-none">Check remaining strings (advanced)</summary>
+                    <p class="text-[10px] text-gray-500 mt-2 mb-2">Optional — verify the remaining open strings against song tuning. The two lowest are covered by the Open low / Open 2nd checks above. Not required to continue.</p>
                     <button type="button" class="nd-cal-run-all-strings w-full py-2 bg-accent hover:bg-accent-light rounded-lg text-xs font-semibold text-white mb-2${runBtnCls}"${runBtnDisabled}>${runBtnLabel}</button>
                     ${seqStatusHtml}
                     <div class="mb-2">${allRows}</div>
-                    ${allButtons}
                 </details>
                 <p class="text-[10px] text-gray-500">If a check fails: retune, confirm the right input channel, raise gain slightly, and try the other channel (dry vs wet).</p>`;
         } else if (step === 6) {
@@ -7358,7 +9298,7 @@ function createNoteDetector(options = {}) {
             const playAlongBusy = !!(wiz.playAlong);
             html = `
                 ${_calWizardDetectBanner(snap)}
-                <p class="text-gray-300 text-xs mb-2"><strong class="text-gray-200">Play part of a song</strong> with Detect on so hits are scored. Use a timed test for a clean ${_CAL_WIZARD_TIMED_PLAYALONG_SEC}s sample window, or minimize manually.</p>
+                <p class="text-gray-300 text-xs mb-2"><strong class="text-gray-200">Play part of a song</strong> with Detect on so hits are scored. Tap <strong>Minimize Wizard — Play Song</strong> to reach the song highway (then <strong>Return to Calibration Wizard</strong> to come back), or <strong>Start Timed Play-Along Test</strong> for a clean ${_CAL_WIZARD_TIMED_PLAYALONG_SEC}s sample window.</p>
                 <p class="text-[10px] text-gray-500 mb-2">Use the speed you normally practice. This measures input vs chart alignment, not tempo.</p>
                 <div class="nd-cal-timing-median text-gray-300 text-xs mb-2">Your average timing vs chart: —</div>
                 <p class="text-[10px] text-gray-500 mb-2">Live session: ${Number.isFinite(liveMed) ? _ndFormatMs(liveMed) + ' average' : 'not enough hits yet'} · ${liveN} hit samples</p>
@@ -7450,6 +9390,25 @@ function createNoteDetector(options = {}) {
             };
         }
 
+        const instrSelect = body.querySelector('.nd-cal-instrument-config');
+        if (instrSelect) {
+            instrSelect.onchange = () => {
+                if (_calWizardState) {
+                    // Stop any in-flight all-strings run / countdown / auto-capture
+                    // first — otherwise it can land a result for the OLD instrument
+                    // into the freshly reset state after the switch.
+                    _calWizardStopAllStringsRun('switch');
+                    _calWizardStopAutoCapture();
+                    _calWizardState.selectedInstrumentConfig = instrSelect.value || null;
+                    // Expected open-string notes change with the instrument, so
+                    // drop stale per-string + quick-check results.
+                    _calWizardState.allStrings = _calWizardDefaultAllStringsState();
+                    _calWizardState.notes = {};
+                }
+                renderCalibrationWizard();
+            };
+        }
+
         const resetTiming = body.querySelector('.nd-cal-reset-timing');
         if (resetTiming) {
             resetTiming.onclick = () => {
@@ -7520,6 +9479,26 @@ function createNoteDetector(options = {}) {
         }
 
         if (step >= 1 && step <= 6) _calWizardRefreshLive();
+
+        // One-shot, per-step-entry reveal of the surface that lives *behind*
+        // this modal (tester feedback: clicking the Tuner panel did nothing
+        // because the wizard overlay covers it). On entering the Tuner step,
+        // open the tuner (it minimizes the wizard). The guard is set BEFORE
+        // firing so the re-render this triggers can't recurse, and a step that
+        // didn't change (e.g. returning from the tuner) never re-fires.
+        //
+        // The Timing step does NOT auto-minimize: a later tester reported the
+        // step "does not load" because the card vanished the instant they
+        // reached it. The step keeps explicit "Minimize Wizard — Play Song" and
+        // "Start Timed Play-Along Test" buttons (both minimize on click) so the
+        // highway is still reachable on demand.
+        const enteredStep = wiz._autoEnterStep !== step;
+        wiz._autoEnterStep = step;
+        if (enteredStep && !wiz.complete && !wiz.tunerMinimized) {
+            if (step === 2) {
+                _calWizardOpenTunerFromWizard();
+            }
+        }
     }
 
     function calibrationWizardNext() {
@@ -8089,6 +10068,40 @@ function createNoteDetector(options = {}) {
         _calLabUpdateBasicAutoButtons();
     }
 
+    // Resolve the concrete power chord the technique check asks for, so the
+    // instruction can name the notes (tester feedback: couldn't tell it wanted
+    // an E5). Power chord = thickest string open (root) + next string 2nd fret
+    // (fifth). Reuses the wizard's tuning-aware resolver; falls back to the
+    // standard-tuning E5 if no tuning/preset context is available.
+    function _calLabPowerChordTargetLabel() {
+        // Pure — resolve the two probe notes ({s0,f0} root + {s1,f2} fifth) under
+        // the SAME live tuning the Lab scores against (currentArrangement /
+        // currentStringCount / tuningOffsets / capo), so the named chord always
+        // matches what's actually tested (standard guitar → E5; honors a loaded
+        // song's tuning/capo). The "<root>5" chord name is only asserted when the
+        // two notes really are a perfect fifth (7 semitones); exotic tunings
+        // where the fixed s0f0+s1f2 shape isn't a fifth just name the two notes.
+        // Falls back to standard-tuning E5 on any error.
+        let root = 'E2', fifth = 'B2', chord = 'E5';
+        try {
+            if (currentStringCount >= 2) {
+                const rootMidi = _ndMidiFromStringFret(0, 0, currentArrangement, currentStringCount, tuningOffsets, capo);
+                const fifthMidi = _ndMidiFromStringFret(1, 2, currentArrangement, currentStringCount, tuningOffsets, capo);
+                if (Number.isFinite(rootMidi) && Number.isFinite(fifthMidi)) {
+                    root = _ndMidiToName(rootMidi);
+                    fifth = _ndMidiToName(fifthMidi);
+                    const interval = (((fifthMidi - rootMidi) % 12) + 12) % 12;
+                    chord = interval === 7 ? String(root).replace(/-?\d+$/, '') + '5' : null;
+                }
+            }
+        } catch (_) { /* keep standard-tuning fallback */ }
+        const lead = chord ? `the ${chord} power chord` : 'the power chord';
+        const leadHtml = chord
+            ? `the <strong class="text-gray-100">${chord}</strong> power chord`
+            : 'the power chord';
+        return { chord, root, fifth, lead, leadHtml };
+    }
+
     function _calLabStartPowerChordAuto(clearFirst) {
         const st = _calLabState;
         if (!st) return;
@@ -8102,11 +10115,12 @@ function createNoteDetector(options = {}) {
         ar.stepId = 'powerChord';
         ar.sessionId = Date.now();
         ar.active = true;
-        _calLabBeginCountdownThen(3, 'Get ready: play a power chord (thickest open + next string 2nd fret)', () => {
+        const pwr = _calLabPowerChordTargetLabel();
+        _calLabBeginCountdownThen(3, `Get ready: play ${pwr.lead} (${pwr.root} open + next string 2nd fret = ${pwr.fifth})`, () => {
             _calLabRunProbeListenWindow({
                 multiNotes: [{ s: 0, f: 0 }, { s: 1, f: 2 }],
                 technique: 'powerChord',
-                label: 'Play a power chord: thickest string open + next string 2nd fret',
+                label: `Play ${pwr.lead}: ${pwr.root} open + ${pwr.fifth} (next string, 2nd fret)`,
                 shortLabel: 'Power chord check',
                 listenMs: _CAL_LAB_AUTO_PWR_LISTEN_MS,
                 intervalMs: _CAL_LAB_AUTO_PWR_INTERVAL_MS,
@@ -8996,10 +11010,11 @@ function createNoteDetector(options = {}) {
                 ? pwrCaps.map((cap, i) => _calLabPowerChordCaptureBlockHtml(cap, i)).join('')
                 : '';
             const simpleDiag = _calLabPowerChordSimpleDiagnosis(st);
+            const pwrTarget = _calLabPowerChordTargetLabel();
             if (st.mode === 'basic') {
                 const busy = _calLabIsAutoBusy(st);
                 const done = st.autoRun && st.autoRun.phase === 'done' && st.autoRun.stepId === 'powerChord';
-                html += `<p class="text-gray-300 text-sm mb-2">Play a power chord: thickest string open + next string 2nd fret.</p>
+                html += `<p class="text-gray-300 text-sm mb-2">Play ${pwrTarget.leadHtml} — thickest string open (<strong class="text-gray-100">${pwrTarget.root}</strong>) + next string, 2nd fret (<strong class="text-gray-100">${pwrTarget.fifth}</strong>).</p>
                     <p class="text-[10px] text-gray-500 mb-2">Try the dry/clean channel if available to compare against a wet tone.</p>
                     ${_calLabBasicAutoControlsHtml('powerChord', 'Start power-chord check', busy, done)}
                     <div class="nd-cal-lab-auto-status text-[11px] text-gray-300 mb-2 min-h-[2.5rem]"></div>
@@ -9011,7 +11026,7 @@ function createNoteDetector(options = {}) {
                         <button type="button" class="nd-cal-lab-cap-pwr w-full py-2 bg-dark-600 hover:bg-dark-500 rounded text-xs text-gray-200 mb-2 mt-1">Capture power chord (manual)</button>
                     </details>`;
             } else {
-                html += `<p class="text-gray-300 text-xs mb-2">Play a power chord: thickest string open + next string at the 2nd fret. Capture while both ring.</p>
+                html += `<p class="text-gray-300 text-xs mb-2">Play ${pwrTarget.leadHtml} — thickest string open (<strong class="text-gray-100">${pwrTarget.root}</strong>) + next string at the 2nd fret (<strong class="text-gray-100">${pwrTarget.fifth}</strong>). Capture while both ring.</p>
                     <p class="text-[10px] text-gray-500 mb-2">Power chords are tested per string. If the root passes but the fifth fails, the issue is usually masking, distortion, or channel choice — not your timing.</p>
                     <p class="text-[10px] text-gray-500 mb-2">Try the dry/clean channel if available to compare against a wet Spark tone.</p>
                     <button type="button" class="nd-cal-lab-cap-pwr w-full py-2 bg-dark-600 hover:bg-dark-500 rounded text-xs text-gray-200 mb-2">Capture power chord</button>
@@ -9431,7 +11446,7 @@ function createNoteDetector(options = {}) {
         // This check must be session-independent (the settings panel can open
         // while Detect is off, when bridgeDesktop is null and
         // _ndBridgeRawFramesAvailable() always returns false). Probe
-        // window.slopsmithDesktop directly and accept either getRawAudioFrame
+        // window.feedBackDesktop directly and accept either getRawAudioFrame
         // (default / unbound source) or getSourceRawAudioFrame (source-bound /
         // splitscreen / multi-input), so the toggle is shown for any capable
         // desktop build regardless of audio session state.
@@ -9445,7 +11460,7 @@ function createNoteDetector(options = {}) {
         // hiding the toggle for all unbound instances on such an addon — is
         // a worse trade-off.
         const _ndCanNativeFrames = (function () {
-            const d = (typeof window !== 'undefined') ? window.slopsmithDesktop : null;
+            const d = (typeof window !== 'undefined') ? window.feedBackDesktop : null;
             const a = d && d.isDesktop && d.audio;
             if (!a) return false;
             return typeof a.getRawAudioFrame === 'function'
@@ -9938,10 +11953,34 @@ function createNoteDetector(options = {}) {
     }
 
     async function populateDevices() {
+        const sel = document.querySelector('.nd-settings-panel .nd-device-select');
+        if (!sel) return;
+        // When note detection actually captures through the native engine, the
+        // input device + channel are chosen once in the onboarding Input Setup
+        // wizard (audio-input domain) — a browser device list here would be
+        // misleading (it only enumerates WASAPI inputs, never ASIO, and is
+        // ignored on the native path), so show the managed state instead.
+        // Gate on the engine being AVAILABLE, not merely "on desktop": if the
+        // native addon failed to load, note detection falls back to getUserMedia
+        // and the user still needs the browser device list to pick an input.
+        const caps = (typeof window !== 'undefined') && window.slopsmith && window.slopsmith.capabilities;
+        const desktop = (typeof window !== 'undefined') ? window.feedBackDesktop : null;
+        let nativeManaged = false;
+        if (desktop && desktop.isDesktop && desktop.audio
+            && caps && typeof caps.command === 'function'
+            && typeof desktop.audio.isAvailable === 'function') {
+            try { nativeManaged = !!(await desktop.audio.isAvailable()); }
+            catch (_) { nativeManaged = false; }
+        }
+        if (nativeManaged) {
+            sel.innerHTML = '<option value="">Set in Input Setup</option>';
+            sel.disabled = true;
+            sel.title = 'Your input device and input are chosen in the Input Setup wizard.';
+            return;
+        }
+        sel.disabled = false;
         try {
             const devices = await navigator.mediaDevices.enumerateDevices();
-            const sel = document.querySelector('.nd-settings-panel .nd-device-select');
-            if (!sel) return;
             sel.innerHTML = '<option value="">Default</option>';
             for (const d of devices) {
                 if (d.kind !== 'audioinput') continue;
@@ -10102,9 +12141,24 @@ function createNoteDetector(options = {}) {
     function updateHUD() {
         if (!enabled) return;
 
-        // Bridge slopsmith's loop state into our drill flag once per
-        // tick. Cheap (one getLoop read); avoids a separate poll.
-        _drillSyncFromLoopState();
+        // Bridge slopsmith's loop state into our drill flag. Loop
+        // changes normally arrive via the playback:loop-set /
+        // playback:loop-cleared events bound in _drillBindEvents; this
+        // is only the safety-net poll for hosts that don't emit them,
+        // throttled to ~1 Hz — getLoop() is a legacy bridge surface on
+        // newer hosts and every call is instrumented (bridge-hit event
+        // + diagnostics snapshot), so a 30 Hz poll is NOT cheap.
+        const nowMs = Date.now();
+        if (nowMs - drillLoopPollLastMs >= DRILL_LOOP_POLL_MS) {
+            drillLoopPollLastMs = nowMs;
+            _drillSyncFromLoopState();
+        }
+        // Detect conductor loop wraps from the chart clock (reliable; the
+        // host loop:restart event doesn't always reach us on this loop path)
+        // and fire the beat-locked metronome. No-op unless a conductor drill
+        // is active. Runs every tick (unthrottled) — it reads the local chart
+        // clock, not the instrumented getLoop() bridge.
+        _drillConductorTick();
         _drillRender();
 
         const total = hits + misses;
@@ -10252,8 +12306,8 @@ function createNoteDetector(options = {}) {
 
         const t = hw.getTime();
         const renderT = t + (hw.getAvOffset ? hw.getAvOffset() / 1000 : 0);
-        const notes = hw.getNotes();
-        const chords = hw.getChords();
+        const notes = _ndChartNotes();
+        const chords = _ndChartChords();
 
         const drawTextReadable = (text, x, y) => {
             if (hw.fillTextUnmirrored) hw.fillTextUnmirrored(text, x, y);
@@ -10426,7 +12480,17 @@ function createNoteDetector(options = {}) {
     function injectButton(bar) {
         const controls = bar || document.getElementById('player-controls');
         if (!controls) return;
-        if (detectBtn && controls.contains(detectBtn)) return;
+        // Idempotency: skip if our button is still live in the DOM. We check
+        // isConnected, NOT controls.contains(detectBtn): in v3 the host's
+        // rehome shim MOVES our button out of #player-controls into the
+        // Plugins rail slot (preserving identity + listeners), so a
+        // membership check against `controls` misses the rehomed button and
+        // injects a fresh duplicate on every song switch (the playSong
+        // wrapper re-calls injectButton each song). isConnected is true in
+        // both the in-bar (v2) and rehomed-to-slot (v3) cases, and false only
+        // when a recreated controls row genuinely orphaned the old button —
+        // which is exactly when we DO want to re-inject.
+        if (detectBtn && detectBtn.isConnected) return;
 
         const closeBtn = controls.querySelector(':scope > button:last-of-type');
 
@@ -10445,6 +12509,14 @@ function createNoteDetector(options = {}) {
         gearBtn.onclick = showSettings;
         if (closeBtn && closeBtn.parentNode === controls) controls.insertBefore(gearBtn, closeBtn);
         else controls.appendChild(gearBtn);
+
+        // NOTE: no standalone "Drill here" button here on purpose. The drill
+        // conductor is a headless engine driven through feedBack's existing UI
+        // (the coaching plugin's post-play "Drill this run" / "Practice this"
+        // buttons call window.noteDetect.startDrill). A note_detect-owned button
+        // would duplicate that entry point and upstream's Section Practice. The
+        // startDrillHere() API stays exported for any host UI that wants a
+        // "drill the bar under the playhead" affordance.
 
         attachInstanceRoot();
         // Sync button class/text with current state. If the instance
@@ -10479,9 +12551,34 @@ function createNoteDetector(options = {}) {
         multiplier = 1;
         maxMultiplier = 1;
         _xpSubmittedTake = false;
+        // A new song supersedes any auto-exit claimed for the previous song's
+        // summary. We only drop our reference — no host cleanup is needed:
+        // the host cancels its own auto-exit on playSong and generation-guards
+        // the release handle, so a stale releaser (e.g. fired by dismissing a
+        // lingering old panel) is an inert no-op and can't navigate the new
+        // song. (The current song's hold is set after this, in
+        // _endOfSongOnEnded.)
+        _ndAutoExitRelease = null;
         noteResults.clear();
+        _scoreLedger.clear();
         _susActiveUntil.clear();
         _chordLastResult.clear();
+        _ndLastMissScanT = null;
+        // Auto-drill: clear the contiguous-miss run and re-read the threshold
+        // from settings (resetScoring runs on every song switch / detect toggle).
+        _autoDrillMisses = _ndAutoDrillMissesSetting();
+        _autoDrillMissStreak = 0;
+        _autoDrillFirstMissT = NaN;
+        _autoDrillLastMissT = NaN;
+        _rescueBuf = new Float32Array(0);
+        _rescueBufEndT = 0;
+        // Zero the rescue counters too — the diagnostic summary reports them
+        // alongside per-song hits/misses, so leaving them would leak
+        // session-cumulative rescue counts into each song's report.
+        _rescueCalls = 0;
+        _rescueWindows = 0;
+        _rescueHits = 0;
+        _rescueSkippedSilent = 0;
         _ndVerifierRejects.length = 0;
         _ndRejectDedup.clear();
         _ndVerifyFailSnap.clear();
@@ -10512,6 +12609,106 @@ function createNoteDetector(options = {}) {
         _diagTimingErrorsHits.length = 0;
     }
 
+    // ── Position-aware score recompute (got-feedback tester report) ────────
+    // When the player repositions BACKWARD in the song — the Restart button
+    // (restartCurrentSong → _audioSeek 'song-restart') or a manual scrub-back —
+    // the live HUD score must reflect only the part of the song up to the new
+    // playhead, not keep the stale cumulative total. (Restart to 0 → 0 notes /
+    // 0%.) Rebuild it from the ledger:
+    //   1. Drop every judgment at/after chart time `t` from the ledger AND the
+    //      display/dedup maps, so replaying forward re-judges those notes (the
+    //      noteResults.has() guards would otherwise skip them) and they re-count
+    //      cleanly instead of double-counting on top of the rolled-back total.
+    //   2. Replay the survivors (notes strictly before `t`) in chart-time order
+    //      through the SAME streak/multiplier/points rules recordJudgment uses,
+    //      so streak, bestStreak, multiplier, maxMultiplier and score are all
+    //      consistent with "as if you'd only played up to here".
+    // updateHUD()'s 33 ms tick picks up the rebuilt counters; no explicit
+    // repaint needed. sectionStats are intentionally left untouched — they feed
+    // the end-of-song summary, not the live HUD, and the ledger doesn't carry
+    // section membership (a known limitation, same as drill-mode cumulation).
+    function _recomputeScoreToPosition(t) {
+        if (!Number.isFinite(t)) return;
+        for (const [key, e] of _scoreLedger) {
+            if (e.t >= t) {
+                _scoreLedger.delete(key);
+                noteResults.delete(key);
+                _susActiveUntil.delete(key);
+                _chordLastResult.delete(key);
+            }
+        }
+        const survivors = Array.from(_scoreLedger.values()).sort((a, b) => a.t - b.t);
+        hits = 0;
+        misses = 0;
+        streak = 0;
+        bestStreak = 0;
+        score = 0;
+        multiplier = 1;
+        maxMultiplier = 1;
+        for (const e of survivors) {
+            if (e.hit) {
+                hits++;
+                streak++;
+                if (streak > bestStreak) bestStreak = streak;
+                multiplier = _ndMultiplierForStreak(streak);
+                if (multiplier > maxMultiplier) maxMultiplier = multiplier;
+                score += (e.chord ? ND_BASE_CHORD : ND_BASE_SINGLE) * multiplier;
+            } else {
+                misses++;
+                streak = 0;
+                multiplier = 1;
+            }
+        }
+    }
+
+    // song:seek handler. Core emits song:seek from its single repositioning
+    // funnel (_audioSeek) with { from, to, reason }. A BACKWARD jump on an
+    // actively-scoring instance rebuilds the score to the new position.
+    function _onSongSeekReposition(e) {
+        // Only an enabled instance has a live HUD worth rebuilding. (Bound
+        // across the per-song silent-disable, so guard here.)
+        if (!enabled) return;
+        const d = (e && e.detail) || {};
+        const to = Number(d.to);
+        if (!Number.isFinite(to)) return;
+        // Drill mode keeps its own per-iteration accounting and the global
+        // score is intentionally cumulative across loop wraps — never recompute
+        // there. The loop-wrap reason is the drill reposition; skip it too as a
+        // belt-and-suspenders guard alongside drillEnabled.
+        if (drillEnabled || d.reason === 'loop-wrap') return;
+        // Only a backward reposition updates the score; a forward seek leaves
+        // earlier judgments intact (the player simply skipped ahead). When the
+        // origin is unknown, treat it as a reposition worth recomputing.
+        const from = Number(d.from);
+        const movedBack = Number.isFinite(from) ? (to < from - 0.05) : true;
+        if (!movedBack) return;
+        _recomputeScoreToPosition(to);
+    }
+
+    function _seekResetBindEvents() {
+        if (seekResetSubscribed) return;
+        if (!window.slopsmith
+            || typeof window.slopsmith.on !== 'function'
+            || typeof window.slopsmith.off !== 'function') return;
+        const fn = _onSongSeekReposition;
+        try {
+            window.slopsmith.on('song:seek', fn);
+        } catch (e) {
+            return;
+        }
+        seekResetOnSeekFn = fn;
+        seekResetSubscribed = true;
+    }
+
+    function _seekResetUnbindEvents() {
+        if (!seekResetSubscribed) return;
+        if (window.slopsmith && typeof window.slopsmith.off === 'function' && seekResetOnSeekFn) {
+            try { window.slopsmith.off('song:seek', seekResetOnSeekFn); } catch (e) {}
+        }
+        seekResetSubscribed = false;
+        seekResetOnSeekFn = null;
+    }
+
     // ── Drill mode (slopsmith loop:restart) ───────────────────────────
     function _drillCurrentLoop() {
         const fallback = { loopA: null, loopB: null };
@@ -10533,6 +12730,752 @@ function createNoteDetector(options = {}) {
         // return the inactive fallback so drill stays off.
         if (!result || typeof result !== 'object') return fallback;
         return result;
+    }
+
+    // ── Drill conductor (ported from slopsmith 1.39.1) ────────────────
+    function _hostGetSpeed() {
+        // The speed slider is the host's source of truth for current
+        // speed (setSpeed writes it); fall back to the audio element.
+        try {
+            const slider = document.getElementById('speed-slider');
+            if (slider && Number.isFinite(Number(slider.value))) return Number(slider.value) / 100;
+        } catch (_) {}
+        const audio = document.getElementById('audio');
+        return (audio && Number.isFinite(audio.playbackRate)) ? audio.playbackRate : 1;
+    }
+
+    function _hostSetSpeed(mul) {
+        if (!Number.isFinite(mul) || mul <= 0) return false;
+        if (typeof window.setSpeed === 'function') { window.setSpeed(mul); return true; }
+        const audio = document.getElementById('audio');
+        if (audio) { audio.playbackRate = mul; return true; }
+        return false;
+    }
+
+    // Called from recordJudgment() on every conceded miss. When the contiguous-
+    // miss streak reaches the configured threshold, drop the player straight into
+    // a drill loop on the run they just fluffed — no need to finish the song and
+    // read the post-play summary. Fires the drill OFF the scoring hot path (this
+    // runs inside checkMisses/matchNotes) via a microtask, and cools down so one
+    // bad run doesn't immediately re-trigger.
+    function _maybeAutoDrill() {
+        const playing = !!(window.slopsmith && window.slopsmith.isPlaying);
+        if (!_ndAutoDrillShouldTrigger(_autoDrillMissStreak, _autoDrillMisses, drillConductorActive, playing)) return;
+        if (_ndPerfNow() < _autoDrillCooldownUntil) return;
+        const first = _autoDrillFirstMissT;
+        const last = _autoDrillLastMissT;
+        const n = _autoDrillMissStreak;
+        _autoDrillMissStreak = 0;                       // consume the run
+        _autoDrillCooldownUntil = _ndPerfNow() + 4000;  // ~4 s guard against re-fire
+        Promise.resolve().then(() => {
+            try {
+                if (Number.isFinite(first) && Number.isFinite(last)) {
+                    const { start, end } = _ndAutoDrillRange(first, last);
+                    startDrill(start, end, { expandContext: true, label: 'Missed run', focus: `${n} missed in a row` });
+                } else {
+                    startDrillHere(null, { expandContext: true, label: 'Missed run' });
+                }
+            } catch (_) { /* a failed auto-drill is a no-op; play continues */ }
+        });
+    }
+
+    async function startDrill(startSec, endSec, opts = {}) {
+        const {
+            label = null,
+            focus = null,
+            goal = _ND_DRILL_DEFAULT_GOAL,
+            speedLadder = _ND_DRILL_DEFAULT_LADDER,
+            expandContext = false,          // widen the loop each side once nailed
+            maxExpansions = 2,              // how many bar-each-side widenings
+        } = opts || {};
+
+        const _hw = resolveHw();
+        const songInfo = (_hw && _hw.getSongInfo && _hw.getSongInfo()) || {};
+        const audio = document.getElementById('audio');
+        const totalDuration = Number.isFinite(songInfo.duration)
+            ? songInfo.duration
+            : (audio && Number.isFinite(audio.duration) ? audio.duration : null);
+        if (!Number.isFinite(totalDuration) || totalDuration <= 0) {
+            console.warn('[note_detect] startDrill: no song duration available — aborting');
+            return false;
+        }
+
+        const requestedStart = Math.max(0, Number(startSec));
+        const judgeEnd = Math.min(totalDuration - 0.05, Number(endSec));
+        if (!Number.isFinite(requestedStart) || !Number.isFinite(judgeEnd)
+                || judgeEnd - requestedStart < 0.5) {
+            console.warn(`[note_detect] startDrill: range too short/invalid (${requestedStart}–${judgeEnd}) — aborting`);
+            return false;
+        }
+
+        // Validate the ladder; fall back to the default on junk input.
+        // Sort ascending so rung 0 is always the slowest.
+        const ladder = (Array.isArray(speedLadder) && speedLadder.length
+            && speedLadder.every(v => Number.isFinite(v) && v > 0))
+            ? speedLadder.slice().sort((a, b) => a - b)
+            : _ND_DRILL_DEFAULT_LADDER.slice();
+
+        // First-note runway: pull judgeStart back so the first scored
+        // note always has reaction time, even when the cluster boundary
+        // lands right on it.
+        const firstOnset = _ndChartOnsets(_hw)
+            .find(t => t >= requestedStart && t <= judgeEnd);
+        const judgeStart = Number.isFinite(firstOnset)
+            ? Math.max(0, Math.min(requestedStart, firstOnset - _ND_DRILL_FIRST_NOTE_RUNWAY_SEC))
+            : requestedStart;
+        const loopStart = Math.max(0, judgeStart - _ND_DRILL_LEAD_IN_SEC);
+        const loopEnd = judgeEnd;
+
+        // Commit conductor state before any await so a loop:restart that
+        // races in mid-setup sees an active drill.
+        drillConductorSavedSpeed = _hostGetSpeed();
+        drillConductorActive = true;
+        // Starting a drill consumes the contiguous-miss run — the misses inside
+        // the drill loop must not accumulate toward another auto-drill trigger.
+        _autoDrillMissStreak = 0;
+        _autoDrillFirstMissT = NaN;
+        _autoDrillLastMissT = NaN;
+        drillConductorLadder = ladder;
+        drillConductorRung = 0;
+        drillConductorGoal = Number.isFinite(goal) ? Math.max(0, Math.min(1, goal)) : _ND_DRILL_DEFAULT_GOAL;
+        drillConductorBest = 0;
+        drillConductorFailStreak = 0;
+        drillConductorTopClears = 0;
+        drillConductorFocus = focus;
+        drillConductorLabel = label || `${judgeStart.toFixed(1)}–${judgeEnd.toFixed(1)}s`;
+        drillConductorRange = { loopStart, loopEnd, judgeStart, judgeEnd };
+        drillConductorExpandsLeft = expandContext ? Math.max(0, maxExpansions) : 0;
+        // Wipe any judgments already sitting in this window from the initial
+        // playthrough — otherwise the first wrap re-scores those stale hits and
+        // the loop "graduates" without the player touching it.
+        _drillClearWindow(judgeStart, judgeEnd);
+        _ndDrillLastChartT = 0;          // reset wrap detector for this drill
+        _ndDrillLastScoredPerf = 0;
+        // Window-level flag the host's loop-wrap handler reads to skip its
+        // count-in during drill iterations (we own the lead-in).
+        window._ndAnyDrillActive = true;
+
+        // NB: do NOT force preservesPitch — real-time time-stretch is CPU-heavy
+        // and was implicated in laggy/buffering playback. Let the host's
+        // setSpeed decide; if no time-stretch, slowing just lowers pitch
+        // (cheap), which is fine for a drill.
+        _hostSetSpeed(ladder[0]);
+
+        // Arm the loop (seeks to loopStart but does NOT auto-play), then
+        // start playback so the lead-in is actually audible.
+        let looped = false;
+        try {
+            if (window.slopsmith && typeof window.slopsmith.setLoop === 'function') {
+                looped = await window.slopsmith.setLoop(loopStart, loopEnd, { reason: 'note_detect-drill' });
+            }
+        } catch (e) {
+            console.warn('[note_detect] startDrill: setLoop threw:', e);
+        }
+        if (!looped) {
+            console.warn('[note_detect] startDrill: setLoop unavailable/failed — aborting');
+            endDrill('setloop-failed');
+            return false;
+        }
+        if (audio) {
+            try { await audio.play(); } catch (_) { /* autoplay may reject; the loop still runs once playing */ }
+        }
+
+        // Drill is pointless without detection running — and the count-in
+        // click is scheduled on the detection AudioContext, so enable BEFORE
+        // playing it. On a cold start (detection off, e.g. right after the
+        // song-end auto-disable) the context doesn't exist yet, so a count-in
+        // here would be silently dropped — the "lead not there" bug.
+        if (!enabled) { try { await enable(); } catch (_) {} }
+
+        // Compute the loop's beat grid; the HUD tick fires a click on each beat
+        // the playhead crosses (lead-in included). Playhead-driven so a pause
+        // silences it and there's no stutter from re-scheduling.
+        _drillInitBeats();
+
+        // Bind our OWN loop:restart listener so each pass is scored even if
+        // the foundation's drillEnabled sync doesn't flip for a plugin loop.
+        if (window.slopsmith && typeof window.slopsmith.on === 'function') {
+            // Re-entrant start (e.g. the HUD loop-nudge re-arms an active drill
+            // via _drillAdjustLoop → startDrill, without going through endDrill):
+            // drop the prior loop:restart registration first so exactly one stays
+            // bound. On a bus that doesn't dedupe (event, fn) pairs, skipping this
+            // stacks handlers and each wrap double-scores the (already-cleared)
+            // window → bogus fail-streak/slowdown.
+            if (drillConductorOnWrapFn && typeof window.slopsmith.off === 'function') {
+                try { window.slopsmith.off('loop:restart', drillConductorOnWrapFn); } catch (_) {}
+            }
+            drillConductorOnWrapFn = _drillConductorOnWrap;
+            try { window.slopsmith.on('loop:restart', drillConductorOnWrapFn); } catch (_) {}
+        }
+
+        _drillConductorShowHud();
+        console.log(`[note_detect] Drill "${drillConductorLabel}" loop=${loopStart.toFixed(1)}–${loopEnd.toFixed(1)}s judge=${judgeStart.toFixed(1)}–${judgeEnd.toFixed(1)}s ladder=${ladder.map(r => Math.round(r * 100) + '%').join('→')} goal=${Math.round(drillConductorGoal * 100)}%`);
+        return true;
+    }
+
+    // Center-anchored drill entry: "point at the hard part, drill around it".
+    // Takes the current playhead (or an explicit center time), picks the bar
+    // under it as a tight starting window (snapped to chart downbeats, falling
+    // back to ±1.5 s with no grid), and hands it to the conductor with
+    // context-expansion ON so the region grows outward each side as it's
+    // earned. This is the entry the hotspot/saved-loop paths lacked — you no
+    // longer need a pre-existing range or a detected weakness to start a drill.
+    function startDrillHere(centerSec = null, opts = {}) {
+        const _hw = resolveHw();
+        const audio = document.getElementById('audio');
+        // Playhead: the <audio> element is ground truth on the web path; fall
+        // back to the chart clock (JUCE mode parks <audio>), then an explicit
+        // arg. (Reading the chart clock first was the "jumped to 0" bug — it
+        // reads 0 when paused/not-yet-anchored.)
+        let center = Number(centerSec);
+        if (!Number.isFinite(center)) {
+            const at = (audio && Number.isFinite(audio.currentTime)) ? audio.currentTime : NaN;
+            const chartT = (_hw && typeof _hw.getTime === 'function') ? _hw.getTime() : NaN;
+            center = Number.isFinite(at) ? at : chartT;
+        }
+        if (!Number.isFinite(center) || center < 0) {
+            console.warn('[note_detect] startDrillHere: no playhead time — aborting');
+            return Promise.resolve(false);
+        }
+
+        // A drill window with no notes can never clear the goal, so it loops
+        // forever — the "stuck 2s loop at the intro" bug. Require notes.
+        const noteTimes = _ndChartOnsets(_hw);
+        if (!noteTimes.length) {
+            console.warn('[note_detect] startDrillHere: chart has nothing to play — aborting');
+            return Promise.resolve(false);
+        }
+
+        const beats = (_hw && _hw.getBeats) ? _hw.getBeats() : null;
+        const downbeats = (Array.isArray(beats) ? beats : [])
+            .filter(b => b && b.measure >= 0 && Number.isFinite(b.time))
+            .map(b => b.time).sort((x, y) => x - y);
+        const prevDb = (t) => { let r = null; for (const x of downbeats) { if (x <= t + 0.02) r = x; else break; } return r; };
+        const nextDb = (t) => { for (const x of downbeats) if (x > t + 0.02) return x; return null; };
+        const barAround = (t) => {
+            let lo = prevDb(t), hi = nextDb(t);
+            if (lo === null || hi === null) { lo = Math.max(0, t - 1.5); hi = t + 1.5; }
+            if (hi - lo < 0.5) hi = lo + 0.5;   // startDrill needs a sane minimum span
+            return [lo, hi];
+        };
+
+        // Tight initial window = the bar under the playhead — but only if it
+        // actually holds notes. Over an empty stretch (intro/rest), anchor on
+        // the nearest note so the drill lands on something playable.
+        let [a, b] = barAround(center);
+        const hasNote = (lo, hi) => noteTimes.some(t => t >= lo && t <= hi);
+        if (!hasNote(a, b)) {
+            let anchor = noteTimes[0], best = Math.abs(anchor - center);
+            for (const t of noteTimes) { const d = Math.abs(t - center); if (d < best) { best = d; anchor = t; } }
+            [a, b] = barAround(anchor);
+        }
+
+        const {
+            goal = _ND_DRILL_DEFAULT_GOAL,
+            speedLadder = _ND_DRILL_DEFAULT_LADDER,
+            expandContext = true,
+            maxExpansions = 3,
+            label = `Drill @ ${_ndMmSs((a + b) / 2)}`,
+        } = opts || {};
+        return startDrill(a, b, { goal, speedLadder, expandContext, maxExpansions, label });
+    }
+
+    // Goal-gate one finished iteration. `snap` is the foundation's
+    // snapshot {idx, hits, misses, accuracy, ...}; accuracy is 0..100.
+    // One finished loop pass. Scores DIRECTLY from this pass's judgments in
+    // the drill window — self-contained, not gated behind the foundation's
+    // drillEnabled/getLoop sync (which wasn't reliably flipping for a
+    // plugin-set loop, so the HUD never refreshed). noteResults is keyed by
+    // chart note (time_s_f), so each pass overwrites the prior verdict — at
+    // wrap time the window holds exactly this pass's results.
+
+    // A drill is just a chunk the MAIN looper owns: re-derive the drill's
+    // range from the live host loop each pass so editing the loop bounds
+    // (A/B buttons, the player's numeric loop inputs, a saved loop) live-
+    // resizes what gets drilled — scoring window, lead-in run-in, and the
+    // beat-click grid all follow. Returns true when the bounds changed.
+    // judgeStart is re-derived as loopStart + the lead-in (the run-in before
+    // scoring begins); the conductor never re-arms setLoop itself, so an
+    // external edit is authoritative.
+    function _drillSyncRangeFromLoop() {
+        if (!drillConductorActive || !drillConductorRange) return false;
+        const lp = _drillCurrentLoop();
+        if (!lp || !Number.isFinite(lp.loopA) || !Number.isFinite(lp.loopB)
+                || lp.loopB - lp.loopA < 0.5) return false;
+        const r = drillConductorRange;
+        // Ignore sub-frame jitter; only react to a real edit.
+        if (Math.abs(lp.loopA - r.loopStart) < 0.02 && Math.abs(lp.loopB - r.loopEnd) < 0.02) return false;
+        const loopStart = Math.max(0, lp.loopA);
+        const loopEnd = lp.loopB;
+        const judgeStart = Math.min(loopEnd - 0.25, loopStart + _ND_DRILL_LEAD_IN_SEC);
+        drillConductorRange = { loopStart, loopEnd, judgeStart, judgeEnd: loopEnd };
+        drillConductorLabel = `${judgeStart.toFixed(1)}–${loopEnd.toFixed(1)}s`;
+        _drillInitBeats();   // beat-click grid follows the resized loop
+        return true;
+    }
+
+    // Widen the drilled loop by ~one bar each side (snapped to chart downbeats,
+    // falling back to ±2 s with no beat grid), re-arm it, and back off a rung so
+    // the wider passage is re-earned. Returns false when there's no room to grow.
+    function _drillExpandLoop() {
+        if (!drillConductorRange) return false;
+        const _hw = resolveHw();
+        const songInfo = (_hw && _hw.getSongInfo && _hw.getSongInfo()) || {};
+        const audioEl = document.getElementById('audio');
+        const dur = Number.isFinite(songInfo.duration) ? songInfo.duration
+            : (audioEl && Number.isFinite(audioEl.duration) ? audioEl.duration : null);
+        const cur = drillConductorRange;
+        const beats = (_hw && _hw.getBeats) ? _hw.getBeats() : null;
+        const downbeats = (Array.isArray(beats) ? beats : [])
+            .filter(b => b && b.measure >= 0 && Number.isFinite(b.time))
+            .map(b => b.time).sort((a, b) => a - b);
+        const prevDb = (t) => { let r = null; for (const x of downbeats) { if (x < t - 0.05) r = x; else break; } return r; };
+        const nextDb = (t) => { for (const x of downbeats) if (x > t + 0.05) return x; return null; };
+        let newStart = prevDb(cur.loopStart);
+        let newEnd = nextDb(cur.loopEnd);
+        if (newStart === null) newStart = Math.max(0, cur.loopStart - 2);
+        if (newEnd === null) newEnd = Number.isFinite(dur) ? Math.min(dur - 0.05, cur.loopEnd + 2) : cur.loopEnd + 2;
+        newStart = Math.min(newStart, cur.loopStart);
+        newEnd = Math.max(newEnd, cur.loopEnd);
+        // No actual room to grow on either side → let the drill finish.
+        if (newStart >= cur.loopStart - 0.05 && newEnd <= cur.loopEnd + 0.05) return false;
+
+        const judgeStart = Math.min(newEnd - 0.25, newStart + _ND_DRILL_LEAD_IN_SEC);
+        drillConductorRange = { loopStart: newStart, loopEnd: newEnd, judgeStart, judgeEnd: newEnd };
+        drillConductorLabel = `${judgeStart.toFixed(1)}–${newEnd.toFixed(1)}s +context`;
+        // Re-earn the wider passage: back off a rung, clear streak/consolidation.
+        if (Array.isArray(drillConductorLadder) && drillConductorLadder.length) {
+            drillConductorRung = Math.max(0, drillConductorRung - 1);
+            _hostSetSpeed(drillConductorLadder[drillConductorRung] || 1);
+        }
+        drillConductorBest = 0;
+        drillConductorFailStreak = 0;
+        drillConductorTopClears = 0;
+        try {
+            if (window.slopsmith && typeof window.slopsmith.setLoop === 'function') {
+                window.slopsmith.setLoop(newStart, newEnd, { reason: 'note_detect-drill-expand' });
+            }
+        } catch (e) { console.warn('[note_detect] drill expand setLoop threw:', e); }
+        _drillInitBeats();
+        _drillConductorUpdateHud({ expanded: true });
+        _drillClearWindow(judgeStart, newEnd);
+        return true;
+    }
+
+    // How many CHART notes (singles + chords) fall in [a, b] — the true
+    // denominator for a drill pass. Same source startDrill uses for the runway.
+    function _drillChartedCount(a, b) {
+        const _hw = resolveHw();
+        if (!_hw) return 0;
+        const inWin = (item) => {
+            const t = Number.isFinite(item && item.t) ? item.t
+                : (item && Number.isFinite(item.time) ? item.time : null);
+            return t != null && t >= a && t <= b;
+        };
+        let n = 0;
+        const notes = _ndChartNotes(_hw);
+        for (const x of notes) if (inWin(x)) n++;
+        const chords = _ndChartChords(_hw);
+        for (const x of chords) if (inWin(x)) n++;
+        return n;
+    }
+
+    // Drop every judgment whose chart time falls in [a, b] so a drill iteration
+    // scores only what the player does THIS pass. Called at drill start and
+    // after scoring each wrap — the conductor can't rely on the browser-only
+    // reopen-on-seek (skipped on the engine-verifier path), which is what let
+    // stale first-play hits keep re-scoring and "graduate" an untouched loop.
+    function _drillClearWindow(a, b) {
+        for (const [key, v] of noteResults) {
+            const t = Number.isFinite(v && v.noteTime) ? v.noteTime
+                : parseFloat(String(key).split('_')[0]);
+            if (Number.isFinite(t) && t >= a && t <= b) {
+                noteResults.delete(key);
+                _susActiveUntil.delete(key);
+                // Mirror _recomputeScoreToPosition: also drop the chord
+                // voicing-rescue cache so a chord straddling the loop boundary
+                // can't keep a stale voicingHit:true and rescue an unplayed
+                // chord on a silent pass (inflating that pass's score).
+                _chordLastResult.delete(key);
+            }
+        }
+    }
+
+    function _drillConductorOnWrap() {
+        if (!drillConductorActive || !drillConductorRange) return;
+        // Follow any live edit to the loop bounds before scoring this pass, so
+        // the drill stays in lock-step with what the player sees/hears.
+        _drillSyncRangeFromLoop();
+        _ndDrillLastScoredPerf = _ndPerfNow();  // stamp so the chart-tick detector won't double-fire
+        const { judgeStart, judgeEnd } = drillConductorRange;
+        const arr = [];
+        for (const v of noteResults.values()) arr.push(v);
+        // Denominator = the notes the CHART asks for in the judge window, NOT
+        // just the ones the detector happened to hear. Grading against "heard"
+        // notes let a pass where you played little or nothing collapse to 0/0
+        // (skipped, so it never failed) or read a couple of stray hits as 100%
+        // — so an empty loop climbed the ladder and "graduated". Grade against
+        // the chart: no play, no pass. (Pairs with the bass miss-rescue, which
+        // pulls most low notes out of the blind spot so they're hittable.)
+        const charted = _drillChartedCount(judgeStart, judgeEnd);
+        // Count hits at the SAME granularity as the denominator: each note and
+        // each chord is worth 1. For a chord, noteResults holds BOTH the
+        // chord-level verdict (key `<t>_chord`, chord:true) AND one entry per
+        // constituent string (no chord flag, same noteTime) — so iterating every
+        // value would credit a hit chord as 1 verdict + N strings while
+        // _drillChartedCount counts the chord once, inflating the score past
+        // 100%. Count the verdict, skip the per-string members (non-`_chord`
+        // entries sharing a chord's time). `arr` above stays intact for the miss
+        // summary, which wants the per-string detail.
+        const chordTimeKeys = new Set();
+        for (const key of noteResults.keys()) {
+            const s = String(key);
+            if (s.endsWith('_chord')) chordTimeKeys.add(s.slice(0, -6));
+        }
+        let hits = 0;
+        for (const [key, j] of noteResults) {
+            const t = Number.isFinite(j && j.noteTime) ? j.noteTime : null;
+            if (t == null || t < judgeStart || t > judgeEnd) continue;
+            if (!String(key).endsWith('_chord') && chordTimeKeys.has(t.toFixed(3))) continue;
+            if (j.hit) hits++;
+        }
+        // Nothing charted here yet (chart still loading, or a rest-only window)
+        // — not a real attempt, so no score and no window clear.
+        const score = _ndDrillPassScore(hits, charted);
+        if (score == null) return;
+        if (score > drillConductorBest) drillConductorBest = score;
+        // Clear this pass's judgments so the NEXT iteration scores only what the
+        // player does next time. `arr` above is a snapshot, so the per-note miss
+        // summary below still works. See _drillClearWindow.
+        _drillClearWindow(judgeStart, judgeEnd);
+
+        const decision = _ndDrillRampDecision(
+            score, drillConductorGoal, drillConductorRung, drillConductorLadder.length,
+            drillConductorTopClears, _ND_DRILL_FULLSPEED_REPS);
+        if (decision.action === 'graduate') {
+            // "Into it & out of it": if opted in and there's room, widen the loop
+            // by a bar each side and re-earn it instead of finishing — so the
+            // hard passage gets practiced IN CONTEXT, not just in isolation.
+            if (drillConductorExpandsLeft > 0 && _drillExpandLoop()) {
+                drillConductorExpandsLeft--;
+                return;
+            }
+            drillConductorTopClears++;
+            _drillConductorUpdateHud({ lastScore: score, graduated: true });
+            endDrill('graduated');
+            return;
+        }
+        if (decision.action === 'consolidate') {
+            // Cleared the goal at full speed, but stay on the drill and lock it
+            // in — the user often didn't KNOW this hotspot until now, so a few
+            // full-speed reps reinforce it before returning to the song.
+            drillConductorTopClears++;
+            drillConductorFailStreak = 0;
+            const repsLeft = Math.max(0, _ND_DRILL_FULLSPEED_REPS - drillConductorTopClears);
+            _drillConductorUpdateHud({ lastScore: score, consolidate: true, repsLeft });
+        } else if (decision.action === 'advance') {
+            // Step up one rung: faster playback, fresh best for the new
+            // speed (the goal must be re-earned at the harder tempo).
+            drillConductorRung = decision.nextRung;
+            drillConductorBest = 0;
+            drillConductorFailStreak = 0;
+            drillConductorTopClears = 0;   // not consolidating until we're at the top
+            const toPct = Math.round((drillConductorLadder[drillConductorRung] || 1) * 100);
+            _hostSetSpeed(drillConductorLadder[drillConductorRung]);
+            _drillConductorUpdateHud({ lastScore: score, advanced: true, toPct });
+        } else {
+            // Missed the goal — a full-speed flub breaks the consolidation streak.
+            drillConductorTopClears = 0;
+            // Held below the goal. Struggling for 3 straight passes → SLOW DOWN
+            // (the user asked for this): step back to a slower rung if we
+            // advanced too soon, or extend the ladder below the floor (down to
+            // 40%) if already at the slowest. Meet the player where they are.
+            drillConductorFailStreak++;
+            if (drillConductorFailStreak >= 3) {
+                if (drillConductorRung > 0) {
+                    drillConductorRung--;                       // back off a premature advance
+                } else {
+                    const cur = drillConductorLadder[0] || 1;
+                    const slower = Math.max(0.4, Math.round((cur - 0.15) * 100) / 100);
+                    if (slower < cur - 1e-6) drillConductorLadder.unshift(slower);  // rung stays 0 → now slower
+                }
+                const sp = drillConductorLadder[drillConductorRung] || 1;
+                drillConductorBest = 0;
+                drillConductorFailStreak = 0;
+                _hostSetSpeed(sp);
+                _drillConductorUpdateHud({ lastScore: score, slowedToPct: Math.round(sp * 100) });
+            } else {
+                // Show WHICH notes were missed this pass and HOW.
+                _drillConductorUpdateHud({ lastScore: score, misses: _ndSummarizeWindowMisses(arr, judgeStart, judgeEnd) });
+            }
+        }
+        // Click cursor resets in _drillConductorTick on the playhead's backward
+        // jump — no scheduling here (the tick owns the metronome now).
+    }
+
+    // Detect a loop wrap from the chart clock (a backward jump) — the
+    // reliable trigger, since the host's loop:restart event doesn't reach
+    // us on this loop path. Called every HUD tick while drilling. Deduped
+    // against _drillConductorOnWrap's own stamp so if loop:restart DID fire
+    // we don't score twice.
+    function _drillConductorTick() {
+        if (!drillConductorActive) return;
+        const _hw = resolveHw();
+        if (!_hw || !_hw.getTime) return;
+        const ct = _hw.getTime();
+        if (_ndDrillLastChartT > 0 && ct >= 0 && ct < _ndDrillLastChartT - 1.0) {
+            // Backward jump = wrap. Reset the click cursor to the loop start so
+            // the metronome re-fires across the new iteration.
+            _drillBeatIdx = 0;
+            // Skip if a loop:restart already scored it.
+            if (_ndPerfNow() - _ndDrillLastScoredPerf > 1200) _drillConductorOnWrap();
+        } else {
+            // Steady playback (incl. lead-in): fire any beats now due. On pause
+            // the playhead freezes → nothing crosses → no click (no backlog).
+            const speed = (drillConductorLadder && drillConductorLadder[drillConductorRung]) || 1;
+            _drillScheduleDueClicks(ct, speed);
+        }
+        _ndDrillLastChartT = ct;
+    }
+
+    // ── Beat-locked drill metronome (PLAYHEAD-DRIVEN) ──────────────────
+    // A click on every beat across the whole loop (lead-in included). Driven
+    // by the chart playhead via _drillConductorTick, NOT pre-scheduled on the
+    // audio clock — the previous schedule-ahead version kept clicking through
+    // a pause (audio clock runs while playback is stopped) and stuttered when
+    // re-scheduled each wrap (overlapping click trains). Playhead-driven fixes
+    // both: when playback pauses the playhead freezes, so no beat is crossed
+    // and no click fires; each beat is scheduled exactly once via a cursor.
+
+    function _drillInitBeats() {
+        _drillBeatTimes = [];
+        _drillBeatIdx = 0;
+        if (!drillConductorRange) return;
+        const _hw = resolveHw();
+        const { loopStart, loopEnd, judgeStart } = drillConductorRange;
+        const beats = (_hw && _hw.getBeats) ? _hw.getBeats() : null;
+        if (Array.isArray(beats) && beats.length) {
+            for (const b of beats) {
+                const bt = (typeof b === 'number') ? b : (b && Number.isFinite(b.time) ? b.time : null);
+                if (bt != null && bt >= loopStart - 1e-6 && bt <= loopEnd) _drillBeatTimes.push(bt);
+            }
+        }
+        if (!_drillBeatTimes.length) {   // no beat grid — fall back to even spacing at the local tempo
+            const bpm = (_hw && _hw.getBPM) ? _hw.getBPM(judgeStart) : 100;
+            const beat = 60 / (Number.isFinite(bpm) && bpm > 0 ? bpm : 100);
+            for (let bt = loopStart; bt <= loopEnd; bt += beat) _drillBeatTimes.push(bt);
+        }
+    }
+
+    // Schedule any beats now due (within the look-ahead) as single clicks at
+    // their exact future audio time = now + (beatChartTime − playhead)/speed.
+    // Called every HUD tick with the current playhead + drill speed.
+    function _drillScheduleDueClicks(ct, speed) {
+        if (!audioCtx || !_drillBeatTimes.length) return;
+        const sp = (Number.isFinite(speed) && speed > 0) ? speed : 1;
+        while (_drillBeatIdx < _drillBeatTimes.length
+               && _drillBeatTimes[_drillBeatIdx] <= ct + _CLICK_LOOKAHEAD_S) {
+            const bt = _drillBeatTimes[_drillBeatIdx];
+            const at = audioCtx.currentTime + Math.max(0, (bt - ct) / sp);
+            const accent = (_drillBeatIdx % 4 === 0);   // approximate downbeat (4/4)
+            try {
+                const osc = audioCtx.createOscillator();
+                const g = audioCtx.createGain();
+                osc.frequency.value = accent ? 1320 : 880;
+                g.gain.setValueAtTime(0.0001, at);
+                g.gain.exponentialRampToValueAtTime(accent ? 0.34 : 0.26, at + 0.004);
+                g.gain.exponentialRampToValueAtTime(0.0001, at + 0.05);
+                osc.connect(g); g.connect(audioCtx.destination);
+                osc.start(at); osc.stop(at + 0.06);
+            } catch (_) { /* click is best-effort */ }
+            _drillBeatIdx++;
+        }
+    }
+
+    function endDrill(reason = 'user') {
+        if (!drillConductorActive) return;
+        drillConductorActive = false;
+        // Misses scored inside the drill loop grew the contiguous-miss run;
+        // clear it (and start a cooldown) so returning to the song doesn't
+        // instantly auto-drill again on the next miss.
+        _autoDrillMissStreak = 0;
+        _autoDrillFirstMissT = NaN;
+        _autoDrillLastMissT = NaN;
+        _autoDrillCooldownUntil = _ndPerfNow() + 4000;
+        const graduated = reason === 'graduated';
+        const label = drillConductorLabel;
+        const best = drillConductorBest;
+
+        // Restore the pre-drill playback speed.
+        if (Number.isFinite(drillConductorSavedSpeed)) _hostSetSpeed(drillConductorSavedSpeed);
+        // Drop the A-B loop (unless the host already cleared it — e.g. a
+        // song change, which routes here with reason 'song-changed').
+        if (reason !== 'song-changed') {
+            try {
+                if (window.slopsmith && typeof window.slopsmith.clearLoop === 'function') {
+                    window.slopsmith.clearLoop({ reason: 'note_detect-drill-end' });
+                }
+            } catch (e) {
+                console.warn('[note_detect] endDrill: clearLoop threw:', e);
+            }
+        }
+        window._ndAnyDrillActive = false;
+        // Unbind our loop:restart listener.
+        if (drillConductorOnWrapFn && window.slopsmith && typeof window.slopsmith.off === 'function') {
+            try { window.slopsmith.off('loop:restart', drillConductorOnWrapFn); } catch (_) {}
+        }
+        drillConductorOnWrapFn = null;
+        _drillConductorHideHud(graduated);
+
+        // Notify listeners — the finder layer chains to the next hotspot
+        // on graduation, and coaching can log the outcome.
+        try {
+            if (window.slopsmith && typeof window.slopsmith.emit === 'function') {
+                window.slopsmith.emit('notedetect:drill-ended', { reason, graduated, label, best });
+            }
+        } catch (_) {}
+
+        drillConductorLadder = null;
+        drillConductorRung = 0;
+        drillConductorBest = 0;
+        drillConductorFocus = null;
+        drillConductorLabel = null;
+        drillConductorSavedSpeed = null;
+        drillConductorRange = null;
+        console.log(`[note_detect] Drill ended (${reason})${graduated ? ` — graduated "${label}" at ${Math.round(best * 100)}%` : ''}`);
+    }
+
+    // ── Drill conductor HUD ───────────────────────────────────────────
+    // Floating overlay on document.body (visible regardless of which
+    // instance container owns the player) showing speed, goal, the last
+    // iteration's score, and best-so-far at the current rung.
+    function _drillConductorShowHud() {
+        // A new drill's HUD supersedes any pending graduation fade-out — cancel
+        // it so the stale timer can't remove THIS (reused-id) HUD out from under
+        // the next drill.
+        if (_drillHudRemoveTimer) { clearTimeout(_drillHudRemoveTimer); _drillHudRemoveTimer = null; }
+        let hud = document.getElementById('nd-drill-hud');
+        if (!hud) {
+            hud = document.createElement('div');
+            hud.id = 'nd-drill-hud';
+            hud.className = 'fixed top-3 left-1/2 -translate-x-1/2 z-[210] min-w-[330px] bg-dark-800 border-2 border-blue-700 rounded-xl shadow-2xl px-4 py-2 text-sm';
+            document.body.appendChild(hud);
+        }
+        _drillConductorUpdateHud();
+    }
+
+    // Render the drill HUD. The message is the user's "way out" signal —
+    // each pass it says either how far short of the goal you are (keep
+    // going) or that you've earned a speed-up / graduated. Always shows an
+    // obvious End button so the loop is never a trap.
+    function _drillConductorUpdateHud(extra = {}) {
+        const hud = document.getElementById('nd-drill-hud');
+        if (!hud) return;
+        const { lastScore = null, graduated = false, advanced = false, consolidate = false, repsLeft = null, toPct = null, slowedToPct = null, misses = null, expanded = false } = extra;
+        const speedPct = drillConductorLadder
+            ? Math.round((drillConductorLadder[drillConductorRung] || 1) * 100) : 100;
+        const goalPct = Math.round((drillConductorGoal || 0) * 100);
+        const bestPct = Math.round((drillConductorBest || 0) * 100);
+        const lastPct = lastScore != null ? Math.round(lastScore * 100) : null;
+        const atTop = drillConductorLadder
+            ? drillConductorRung >= drillConductorLadder.length - 1 : true;
+
+        let banner;
+        if (graduated) {
+            banner = `<div class="text-green-300 font-bold text-sm">✓ Nailed it at full speed — drill complete!</div>`;
+        } else if (expanded) {
+            banner = `<div class="text-green-300 font-bold text-sm">✓ Nailed! Now widening the loop — play into and out of it</div>`;
+        } else if (advanced) {
+            banner = `<div class="text-green-300 font-bold text-sm">▲ Time to go faster — now ${toPct != null ? toPct : speedPct}% speed</div>`;
+        } else if (consolidate) {
+            const n = repsLeft != null ? repsLeft : 0;
+            banner = `<div class="text-green-300 font-bold text-sm">✓ Clean at full speed! ${n > 0 ? `Lock it in — ${n} more to graduate` : 'One more to graduate'}</div>`;
+        } else if (slowedToPct != null) {
+            banner = `<div class="text-blue-300 font-bold text-sm">▼ Slowing to ${slowedToPct}% — get it solid here first</div>`;
+        } else if (lastPct != null) {
+            const ok = lastPct >= goalPct;
+            banner = ok
+                ? `<div class="text-green-300 text-sm">Last pass <span class="font-bold">${lastPct}%</span> — clean!</div>`
+                : `<div class="text-amber-200 text-sm">Last pass <span class="font-bold">${lastPct}%</span> — need <span class="font-bold">${goalPct}%</span> to speed up. Keep going.</div>`;
+        } else {
+            banner = `<div class="text-gray-300 text-sm">Play the loop — hit <span class="font-bold">${goalPct}%</span> clean to speed up.</div>`;
+        }
+        // drillConductorFocus / drillConductorLabel can come from the public
+        // startDrill(start, end, { label, focus }) opts, so escape them before
+        // interpolating into this innerHTML sink (consistent with the summary
+        // card's handling of user-facing strings).
+        const sub = `<div class="text-gray-500 text-[11px] mt-0.5">🎯 ${speedPct}% speed${atTop ? ' (full)' : ''} · best ${bestPct}%${drillConductorFocus ? ' · ' + _ndEscapeHtml(drillConductorFocus) : (drillConductorLabel ? ' · ' + _ndEscapeHtml(drillConductorLabel) : '')}</div>`;
+        // Per-note "what you missed + how" for the pass just finished.
+        const howColor = { missed: 'text-red-300', late: 'text-amber-300', early: 'text-amber-300', sharp: 'text-purple-300', flat: 'text-purple-300', wrong: 'text-red-300' };
+        let missList = '';
+        if (Array.isArray(misses) && misses.length) {
+            const shown = misses.slice(0, 6).map((m) => {
+                const pos = `S${(Number.isInteger(m.s) ? m.s + 1 : '?')}·${Number.isInteger(m.f) ? 'fr' + m.f : '?'}`;
+                return `<div class="flex justify-between gap-3"><span class="text-gray-300">${pos}</span><span class="${howColor[m.how] || 'text-gray-400'}">${m.detail}</span></div>`;
+            }).join('');
+            const more = misses.length > 6 ? `<div class="text-gray-600 text-[10px]">+${misses.length - 6} more</div>` : '';
+            missList = `<div class="mt-1.5 pt-1.5 border-t border-gray-700 text-[11px] font-mono leading-tight">`
+                + `<div class="text-gray-500 text-[10px] uppercase tracking-wide mb-0.5">Missed this pass</div>${shown}${more}</div>`;
+        }
+        // Editable loop bounds — nudge start/end ±2s to carve exactly the
+        // passage you want (e.g. trim past a note in the detector's blind
+        // spot). Each nudge re-arms the drill on the new region.
+        const _mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+        const rng = drillConductorRange || {};
+        const nb = (edge, d, t) => `<button class="nd-loop-nudge px-2 py-0.5 bg-dark-600 hover:bg-dark-500 rounded text-gray-300" data-edge="${edge}" data-d="${d}" title="${t}">${d < 0 ? '−' : '+'}</button>`;
+        const loopRow = (Number.isFinite(rng.judgeStart) && Number.isFinite(rng.judgeEnd))
+            ? `<div class="flex items-center gap-2 mt-1.5 pt-1.5 border-t border-gray-700 text-[11px]">
+                   <span class="text-gray-500">Loop</span>
+                   ${nb('start', -2, 'Start 2s earlier')}<span class="text-gray-300 font-mono">${_mmss(rng.judgeStart)}</span>${nb('start', 2, 'Start 2s later')}
+                   <span class="text-gray-600">–</span>
+                   ${nb('end', -2, 'End 2s earlier')}<span class="text-gray-300 font-mono">${_mmss(rng.judgeEnd)}</span>${nb('end', 2, 'End 2s later')}
+               </div>`
+            : '';
+        hud.innerHTML = `
+            <div class="flex items-start gap-3">
+                <div class="flex-1">${banner}${sub}${missList}${loopRow}</div>
+                <button id="nd-drill-end" class="px-2.5 py-1 bg-dark-600 hover:bg-dark-500 text-gray-200 rounded-lg text-xs font-semibold whitespace-nowrap" title="End drill">✕ End</button>
+            </div>`;
+        const endBtn = hud.querySelector('#nd-drill-end');
+        if (endBtn) endBtn.onclick = () => endDrill('user');
+        hud.querySelectorAll('.nd-loop-nudge').forEach((b) => {
+            b.onclick = () => _drillAdjustLoop(b.dataset.edge, Number(b.dataset.d));
+        });
+    }
+
+    // Re-arm the current drill with the loop edge nudged by `d` seconds. Lets
+    // the player carve the loop (the original auto-bounds are just a starting
+    // point) — e.g. trim a low note the detector can't hear out of the region.
+    function _drillAdjustLoop(edge, d) {
+        if (!drillConductorActive || !drillConductorRange || !Number.isFinite(d)) return;
+        let start = drillConductorRange.judgeStart;
+        let end = drillConductorRange.judgeEnd;
+        if (edge === 'start') start = Math.max(0, start + d);
+        else end = end + d;
+        if (!(end - start >= 0.5)) return;   // keep a sane minimum span
+        // Fresh drill on the new region (resets the speed ladder — a new loop
+        // earns its speed-up again); preserve the goal.
+        startDrill(start, end, { goal: drillConductorGoal }).catch(() => {});
+    }
+
+    function _drillConductorHideHud(graduated) {
+        const hud = document.getElementById('nd-drill-hud');
+        if (!hud) return;
+        if (graduated) {
+            // Leave the graduation message up briefly, then fade. Capture THIS
+            // node and store the timer id: on graduation the finder chains a new
+            // startDrill within 3s that reuses the #nd-drill-hud id, so a blind
+            // getElementById().remove() here would yank the NEXT drill's HUD
+            // (incl. its ✕ End button). _drillConductorShowHud cancels this timer
+            // when the next HUD appears; the isConnected guard is belt-and-braces.
+            _drillConductorUpdateHud({ graduated: true });
+            _drillHudRemoveTimer = setTimeout(() => {
+                _drillHudRemoveTimer = null;
+                if (hud.isConnected) hud.remove();
+            }, 3000);
+        } else {
+            hud.remove();
+        }
     }
 
     function _drillResetIteration(startT) {
@@ -10590,6 +13533,11 @@ function createNoteDetector(options = {}) {
     }
 
     function _drillOnSongChanged() {
+        // A conductor drill belongs to the previous song's passage — end it
+        // (drops the A-B loop, restores speed, removes the HUD, unbinds its
+        // own loop:restart listener). reason 'song-changed' skips clearLoop
+        // since the host already dropped the loop on the switch.
+        if (drillConductorActive) endDrill('song-changed');
         // New song = different passage; stale iterations don't apply.
         // Also drop drillEnabled so getDrillStats() doesn't report
         // active=true between this event and the next HUD sync (which
@@ -10616,21 +13564,32 @@ function createNoteDetector(options = {}) {
         // down what landed so a retry on the next call is clean.
         const onLoopRestart = _drillOnLoopRestart;
         const onSongChanged = _drillOnSongChanged;
+        // Loop set/clear notifications from the playback capability
+        // (feedBack emits these on window.feedBack as
+        // playback:loop-set / playback:loop-cleared). These make drill
+        // activation event-driven; the updateHUD getLoop() poll is
+        // only a throttled fallback for hosts without them.
+        const onLoopChanged = () => _drillSyncFromLoopState();
         try {
             window.slopsmith.on('loop:restart', onLoopRestart);
             window.slopsmith.on('song:loaded', onSongChanged);
             window.slopsmith.on('song:ended', onSongChanged);
+            window.slopsmith.on('playback:loop-set', onLoopChanged);
+            window.slopsmith.on('playback:loop-cleared', onLoopChanged);
         } catch (e) {
             // Partial registration — unwind so we don't leak handlers.
             if (typeof window.slopsmith.off === 'function') {
                 try { window.slopsmith.off('loop:restart', onLoopRestart); } catch (_) {}
                 try { window.slopsmith.off('song:loaded', onSongChanged); } catch (_) {}
                 try { window.slopsmith.off('song:ended', onSongChanged); } catch (_) {}
+                try { window.slopsmith.off('playback:loop-set', onLoopChanged); } catch (_) {}
+                try { window.slopsmith.off('playback:loop-cleared', onLoopChanged); } catch (_) {}
             }
             return;
         }
         drillOnLoopRestartFn = onLoopRestart;
         drillOnSongChangedFn = onSongChanged;
+        drillOnLoopChangedFn = onLoopChanged;
         drillSubscribed = true;
     }
 
@@ -10722,23 +13681,50 @@ function createNoteDetector(options = {}) {
     // should be scoring changes (late load, song change, arrangement switch).
     function _ndChartSignature() {
         if (!hw || typeof hw.getNotes !== 'function') return '';
-        const notes = hw.getNotes() || [];
+        // Filtered, so MOVING THE MASTERY SLIDER changes the signature and the
+        // detect loop re-pushes the reduced chart to the engine (feedback#226).
+        const notes = _ndChartNotes();
         const n = notes.length;
         let c = 0;
-        for (const ch of (hw.getChords() || [])) c += ((ch && ch.notes) || []).length;
-        // Cheap content discriminator: first + last note onset time. Two
-        // different songs with the same note/chord counts and arrangement
-        // would otherwise hash identically, leaving a stale chart on the
-        // engine if a song:loaded handler ever misfired.
-        const firstT = n > 0 && Number.isFinite(notes[0].t) ? notes[0].t : 0;
-        const lastT = n > 0 && Number.isFinite(notes[n - 1].t) ? notes[n - 1].t : 0;
+        // Content hash over the note/chord IDENTITIES, not just how many there
+        // are. Counts + first/last onset were enough when the chart only changed
+        // on song/arrangement load, but the mastery slider can swap WHICH notes
+        // are displayed without changing HOW MANY — two slider positions with the
+        // same total would hash identically and leave the engine scoring a chart
+        // that is no longer on screen. FNV-1a over (t, s, f); O(chart) on the
+        // 50 ms tick is nothing beside the FFT work already on this path.
+        let fnv = 0x811c9dc5;
+        const mix = (v) => { fnv ^= (v | 0); fnv = Math.imul(fnv, 0x01000193); };
+        // Hash EVERY field _ndPushChartToBridge actually sends, not just position:
+        // a difficulty level can swap in the same note at the same string/fret with
+        // a different sustain or technique (a note that becomes a sustain, or gains
+        // a bend, higher up the ladder). Hashing only t/s/f would leave the engine
+        // verifying stale sus/technique data against the new chart.
+        const mixNote = (nn) => {
+            mix(Math.round((Number.isFinite(nn.t) ? nn.t : 0) * 1000));
+            mix(((nn.s | 0) * 100) + (nn.f | 0));
+            mix(Math.round((Number.isFinite(nn.sus) ? nn.sus : 0) * 1000));
+            mix((nn.ho ? 1 : 0) | (nn.po ? 2 : 0) | (nn.b ? 4 : 0)
+                | (nn.sl ? 8 : 0) | (nn.hm ? 16 : 0) | (nn.mt ? 32 : 0));
+        };
+        for (const nn of notes) if (nn) mixNote(nn);
+        for (const ch of _ndChartChords()) {
+            const members = (ch && ch.notes) || [];
+            c += members.length;
+            mix(Math.round((ch && Number.isFinite(ch.t) ? ch.t : 0) * 1000));
+            // Each constituent in full, not just how many there are: a difficulty
+            // change can swap a chord's VOICING at the same onset with the same
+            // member count, and the engine would keep scoring the old frets.
+            // Mirrors the flattened payload _ndPushChartToBridge() sends.
+            for (const m of members) if (m) mixNote({ ...m, t: (ch && ch.t) });
+        }
         // timingTolerance / pitchTolerance are part of the signature so moving
         // a tolerance slider re-pushes the chart and the engine picks the new
         // value up live — without this the popup sliders are inert on the
         // engine-verifier path until the next song/arrangement change.
         return n + ':' + c + ':' + currentArrangement + ':' + currentStringCount
             + ':' + capo + ':' + timingTolerance + ':' + pitchTolerance
-            + ':' + firstT + ':' + lastT;
+            + ':' + (fnv >>> 0);
     }
 
     async function _ndPushChartToBridge() {
@@ -10776,7 +13762,7 @@ function createNoteDetector(options = {}) {
         const chordKeyById = new Map();
         // Single notes. `mt` (muted) notes are skipped — the legacy
         // matchNotes path skips them too (`if (n.mt) continue`).
-        const single = hw.getNotes() || [];
+        const single = _ndChartNotes();
         for (const n of single) {
             if (!n || n.mt) continue;
             const id = noteKey(n, n.t);
@@ -10792,9 +13778,9 @@ function createNoteDetector(options = {}) {
             notes.push(entry);
             byId.set(id, { ...n });
         }
-        // Chord constituents from hw.getChords() — pushed as plain notes;
-        // chord grouping happens by timestamp below.
-        const chords = hw.getChords() || [];
+        // Chord constituents from the (filtered) chart — pushed as plain
+        // notes; chord grouping happens by timestamp below.
+        const chords = _ndChartChords();
         for (const c of chords) {
             for (const cn of (c.notes || [])) {
                 if (!cn || cn.mt) continue;
@@ -10893,13 +13879,20 @@ function createNoteDetector(options = {}) {
         // A backward jump (drill A-B loop wrap or a manual seek-back): the
         // engine re-opens notes at/after the new position, so drop our dedup
         // entries for those same notes. Otherwise the re-scored verdicts are
-        // skipped by the `noteResults.has(key)` guard below and a drilled
-        // passage scores only on its first iteration. 0.25 s matches the
-        // engine's own backward-jump threshold.
+        // skipped by the _ndAlreadyCounted() guard below and a drilled passage
+        // scores only on its first iteration. 0.25 s matches the engine's own
+        // backward-jump threshold.
+        //
+        // _scoreLedger is dropped in lockstep with noteResults: it now backs
+        // that guard, so leaving a re-opened note in the ledger would keep it
+        // suppressed forever. recordJudgment re-ledgers each note as it
+        // re-scores, and the entry it writes is the same one it would have
+        // overwritten in place, so the rebuilt ledger is unchanged.
         if (playheadAudio < _ndLastPushedPlayhead - 0.25) {
             for (const [id, cn] of _ndVerifierChartById) {
                 if (cn && Number.isFinite(cn.t) && cn.t >= playheadAudio) {
                     noteResults.delete(id);
+                    _scoreLedger.delete(id);
                     _susActiveUntil.delete(id);
                 }
             }
@@ -10908,6 +13901,7 @@ function createNoteDetector(options = {}) {
             for (const [ckey, grp] of _ndVerifierChords) {
                 if (grp && Number.isFinite(grp.t) && grp.t >= playheadAudio) {
                     noteResults.delete(ckey);
+                    _scoreLedger.delete(ckey);
                     _ndPendingChords.delete(ckey);
                 }
             }
@@ -10922,11 +13916,12 @@ function createNoteDetector(options = {}) {
             return;
         }
         if (!Array.isArray(verdicts) || verdicts.length === 0) return;
+        if (verdicts.length > _ndDrainStats.maxBatch) _ndDrainStats.maxBatch = verdicts.length;
 
         for (const v of verdicts) {
             if (!v || typeof v.id !== 'string') continue;
             const cn = _ndVerifierChartById.get(v.id);
-            if (!cn) continue;
+            if (!cn) { _ndDrainStats.dropUnknownId++; continue; }
 
             // Silence gate — see _ndLevelSamples. If the input was below
             // the silence threshold across the entire ±200 ms window
@@ -10992,7 +13987,8 @@ function createNoteDetector(options = {}) {
             // with N-of-M leniency (see _ndFinalizeChordVerdict).
             const chordKey = _ndVerifierChordKeyOf.get(v.id);
             if (chordKey) {
-                if (noteResults.has(chordKey)) continue;  // chord already judged
+                // Chord already judged — a re-delivery, not a new strum.
+                if (_ndAlreadyCounted(chordKey)) { _ndDrainStats.suppressedRedelivery++; continue; }
                 let pc = _ndPendingChords.get(chordKey);
                 if (!pc) { pc = new Map(); _ndPendingChords.set(chordKey, pc); }
                 pc.set(v.id, v);
@@ -11006,7 +14002,7 @@ function createNoteDetector(options = {}) {
 
             // Lone single note.
             const key = v.id;
-            if (noteResults.has(key)) continue;
+            if (_ndAlreadyCounted(key)) { _ndDrainStats.suppressedRedelivery++; continue; }
 
             const expectedMidi = _ndMidiFromStringFret(
                 cn.s, cn.f, currentArrangement, currentStringCount, tuningOffsets, capo
@@ -11123,7 +14119,7 @@ function createNoteDetector(options = {}) {
     // every string would reject chords that clearly rang. Emits one chord
     // judgment (chord:true), mirroring the legacy chord path.
     function _ndFinalizeChordVerdict(chordKey, grp, verdictMap) {
-        if (noteResults.has(chordKey)) return;
+        if (_ndAlreadyCounted(chordKey)) return;
         let hitStrings = 0;
         let detectedTime = null;   // onset-derived time from a struck string
         let bestCents = null;
@@ -11571,10 +14567,15 @@ function createNoteDetector(options = {}) {
                 try { window.slopsmith.off('song:loaded', drillOnSongChangedFn); } catch (e) {}
                 try { window.slopsmith.off('song:ended', drillOnSongChangedFn); } catch (e) {}
             }
+            if (drillOnLoopChangedFn) {
+                try { window.slopsmith.off('playback:loop-set', drillOnLoopChangedFn); } catch (e) {}
+                try { window.slopsmith.off('playback:loop-cleared', drillOnLoopChangedFn); } catch (e) {}
+            }
         }
         drillSubscribed = false;
         drillOnLoopRestartFn = null;
         drillOnSongChangedFn = null;
+        drillOnLoopChangedFn = null;
     }
 
     // End-of-song summary. Fire showSummary() when the audio reaches
@@ -11592,9 +14593,51 @@ function createNoteDetector(options = {}) {
     // also doubles the journal event). The user re-enables for the
     // next track the same way they already do today — the playSong
     // wrapper silent-disables on song-switch regardless.
+    // A take is only worth a summary (and the XP that rides with it) once the
+    // player has actually played something. Was inline in showSummary; the gig
+    // path below needs the same answer without building an overlay.
+    const _SUMMARY_MIN_JUDGMENTS = 5;
+    function _summaryWorthy() {
+        return (hits + misses) >= _SUMMARY_MIN_JUDGMENTS;
+    }
+
+    // A gig is a SET: the career plugin shows ONE card at the end of it, scoring
+    // every song played. A per-song summary on top of that is wrong twice over —
+    // it interrupts the set with a popup after each song, and (worse) it
+    // claimAutoExit's, so the host's play queue would not advance to the next
+    // song until the player dismissed it. The set stalled on a popup every time.
+    //
+    // Narrow on purpose: only the 'gig' queue source. A playlist or album keeps
+    // its per-song summary, which is what people already expect there.
+    function _inGigSet() {
+        // Same lookup showSummary's Up-Next wiring uses, including the legacy
+        // `slopsmith` alias: a host that exposes only that one would otherwise
+        // look queue-less here, and the popup would come back in gigs on exactly
+        // the builds least likely to be tested.
+        const q = (window.feedBack && window.feedBack.playQueue)
+            || (window.slopsmith && window.slopsmith.playQueue)
+            || null;
+        if (!q || typeof q.active !== 'function' || typeof q.source !== 'function') return false;
+        try { return q.active() && q.source() === 'gig'; } catch (_) { return false; }
+    }
+
     function _endOfSongOnEnded() {
         if (!isDefault) return;
         if (!enabled) return;
+
+        // In a gig, skip the overlay — but still credit the take, exactly as a
+        // built summary would have (same _summaryWorthy() gate showSummary
+        // applies), and still tear the detector down between songs.
+        if (_inGigSet()) {
+            try {
+                if (_summaryWorthy()) _submitSongXp();
+            } catch (e) {
+                console.warn('[note_detect] gig-song XP failed:', e && e.message ? e.message : e);
+            }
+            try { disable({ silent: true }); } catch (e) { /* teardown is best-effort */ }
+            return;
+        }
+
         // showSummary() has its own `total < 5` guard, so a song that
         // ended before the user played anything meaningful is silently
         // skipped. When a training take is armed, _recOnEnded opens the
@@ -11604,7 +14647,9 @@ function createNoteDetector(options = {}) {
         // now matters: a new song's playSong hook resets hits/misses, so
         // a deferred *re-render* would describe the wrong song.
         try {
-            const built = showSummary(_recArmedForTraining ? { startHidden: true } : undefined);
+            // claimAutoExit: this is the natural song-end summary, so it owns
+            // the host's post-song return (see showSummary / _ndDismissSummary).
+            const built = showSummary({ startHidden: _recArmedForTraining, claimAutoExit: true, autoSave: _ndAutoSaveEnabled() });
             // Only mark deferred when an overlay was actually built and
             // hidden — a <5-judgment take builds nothing, so there'd be
             // nothing for _runDeferredSummary() to reveal.
@@ -11712,6 +14757,14 @@ function createNoteDetector(options = {}) {
         const overlay = instanceRoot.querySelector('.nd-summary-overlay');
         if (overlay) {
             overlay.style.display = '';
+            // A queue Up-Next countdown built on a hidden card is held until
+            // now — starting it any earlier could advance the queue before the
+            // card was ever visible (see showSummary's _ndStartUpNext).
+            if (typeof overlay._ndStartUpNext === 'function') {
+                const _start = overlay._ndStartUpNext;
+                overlay._ndStartUpNext = null;
+                _start();
+            }
             // Play the reveal sequence now that the overlay is actually
             // visible, using the stats captured at build time (the live
             // counters may already belong to the next song).
@@ -11969,7 +15022,9 @@ function createNoteDetector(options = {}) {
         const t = (resolveHw() && hw.getTime) ? hw.getTime() : 0;
         const key = 'ext:' + (Number.isFinite(midi) ? midi : 'x') + ':' + Number(t).toFixed(3) + ':' + (hit ? 'h' : 'm');
         try {
-            recordJudgment(key, { hit: !!hit, detectedMidi: hit && Number.isFinite(midi) ? midi : null, _external: true },
+            // noteTime = the playhead at which this external verdict landed, so
+            // the position-aware ledger can roll it back on a seek-before-t.
+            recordJudgment(key, { hit: !!hit, detectedMidi: hit && Number.isFinite(midi) ? midi : null, noteTime: t, _external: true },
                 { count: true, emit: true });
         } catch (_) {}
     }
@@ -12063,6 +15118,9 @@ function createNoteDetector(options = {}) {
             return false;
         }
         ensureDrawHook();
+        // Re-assert the calibrated engine input gain (the input-level wizard's
+        // result) so it survives app restarts / a host that re-inits engine gain.
+        _ndApplyEngineGain();
         // Subscribe to slopsmith loop / song events for drill mode.
         // Idempotent — _drillBindEvents bails when already subscribed,
         // so re-enabling after a disable doesn't double-bind. Listeners
@@ -12077,6 +15135,12 @@ function createNoteDetector(options = {}) {
         // the endOfSong/drill bindings it persists across the per-song silent-
         // disable and is only torn down by destroy(); idempotent + default-only.
         _reArmBindEvents();
+        // Bind song:seek so a backward reposition (Restart button / scrub-back)
+        // rebuilds the live score to the new playhead instead of keeping the
+        // stale total. Same persist-across-silent-disable lifecycle; handler
+        // self-gates on `enabled`. NOT default-only — each split panel rebuilds
+        // its own HUD.
+        _seekResetBindEvents();
         // Sync drill state once at enable so a user enabling detection
         // while a loop is already active starts counting iterations
         // from the very next judgment, not after the first HUD tick.
@@ -12213,6 +15277,10 @@ function createNoteDetector(options = {}) {
     function disable(disableOptions) {
         if (!enabled) return;
         enabled = false;
+        // A conductor drill is pointless without detection running — end it so
+        // the A-B loop, speed override, HUD, and its loop:restart listener
+        // don't survive Detect being turned off.
+        if (drillConductorActive) endDrill('disabled');
         // A contained-playback chart can't outlive detection. Clear the engine
         // slot ownership and un-suspend host scoring synchronously so the next
         // enable() starts clean — the async host re-push is pointless here
@@ -12232,6 +15300,9 @@ function createNoteDetector(options = {}) {
         // bail on mismatch rather than apply post-disable detections.
         sessionGen++;
         stopAudio();
+        // Release our audio-input requester ref (the engine + device stay up for
+        // any other consumer; the domain ref-counts). Best-effort, fire-and-forget.
+        _ndCloseSelectedInputSource(ND_AUDIO_REQUESTER);
         stopHUD();
         // Always clear external state on disable: _extWatchClose no longer
         // unsubscribes (to avoid dropping first-note verdicts on reconnect),
@@ -12277,9 +15348,12 @@ function createNoteDetector(options = {}) {
         // callers like splitscreen that unmount a panel without
         // meaning to end-of-song the session.
         disable({ silent: true });
+        // Persistent watchdog (bound at construction) — tear it down here.
+        if (scoringWatchdog) { clearInterval(scoringWatchdog); scoringWatchdog = null; }
+        try { _clearScoringStall(); } catch (_) {}
         // Free the engine input source we allocated for this instance (if any).
         // disable()→stopAudio() already cleared bridgeDesktop, so this re-resolves
-        // window.slopsmithDesktop. No-op for the default singleton / source 0.
+        // window.feedBackDesktop. No-op for the default singleton / source 0.
         _ndReleaseOwnedSource();
         calibrationWizardClose();
         calibrationLabClose();
@@ -12290,6 +15364,7 @@ function createNoteDetector(options = {}) {
         _drillUnbindEvents();
         _endOfSongUnbindEvents();
         _reArmUnbindEvents();
+        _seekResetUnbindEvents();
         _chartStateUnbindEvents();
         _recUnbindEvents();
         _unbindAutoRecord();
@@ -12393,6 +15468,20 @@ function createNoteDetector(options = {}) {
                 best_streak: bestStreak,
                 singles: { hits: _diagSingles.hits, misses: _diagSingles.misses, accuracy: sAcc },
                 chords:  { hits: _diagChords.hits,  misses: _diagChords.misses,  accuracy: cAcc },
+                rescue: { calls: _rescueCalls, windows: _rescueWindows, hits: _rescueHits, skipped_silent: _rescueSkippedSilent },
+                // Clean vs loose hit split — low clean_rate next to high
+                // accuracy = sloppy-but-technically-hit.
+                clean_hits: _diagClean.clean,
+                loose_hits: _diagClean.loose,
+                clean_rate: hits > 0 ? +(_diagClean.clean / hits).toFixed(3) : null,
+            },
+            // Engine-drain health. All zeros on the browser path (the drain
+            // never runs). See _ndDrainStats for how to read a non-zero.
+            engine_drain: {
+                active: _ndUsingEngineVerifier,
+                drop_unknown_id: _ndDrainStats.dropUnknownId,
+                suppressed_redelivery: _ndDrainStats.suppressedRedelivery,
+                max_batch: _ndDrainStats.maxBatch,
             },
             miss_breakdown: { ..._diagBreakdown },
             per_string: _diagPerString.map((slot, s) => ({
@@ -13136,6 +16225,14 @@ function createNoteDetector(options = {}) {
                         capo:         (info.capo != null) ? info.capo : null,
                         format:       info.format || null,
                         duration_s:   (info.duration != null) ? info.duration : null,
+                        // The difficulty this take was PLAYED at. arrangement.json
+                        // is the filtered chart, so it already matches the audio —
+                        // these let a consumer segment the dataset by difficulty
+                        // (and spot a reduced take) instead of being blind to it.
+                        // has_phrase_data false => the song has no phrase data, so
+                        // no filtering was possible and the chart is the full one.
+                        mastery:          chartSnapshot ? chartSnapshot.mastery : null,
+                        has_phrase_data:  chartSnapshot ? !!chartSnapshot.hasPhraseData : false,
                     },
                     settings: {
                         detection_method:        detectionMethod,
@@ -13202,7 +16299,9 @@ function createNoteDetector(options = {}) {
                             // pinned at song:ended) — the server writes it
                             // into the bundle as arrangement.json. null when
                             // the host exposed no chart.
-                            arrangement: chartSnapshot || null,
+                            arrangement: chartSnapshot
+                                ? { notes: chartSnapshot.notes, chords: chartSnapshot.chords }
+                                : null,
                             upload_url: uploadUrl,
                         }),
                     });
@@ -13322,13 +16421,10 @@ function createNoteDetector(options = {}) {
                 const cdlcFilenameAtEnd =
                     (songInfoAtEnd && songInfoAtEnd.filename)
                     || _ndShared.currentFilename || '';
-                // Pin the ground-truth note chart too — the arrangement
-                // the highway rendered. hw.getNotes()/getChords() return
-                // {} once the user navigates away, same as getSongInfo().
-                const chartAtEnd = {
-                    notes:  (hw && hw.getNotes)  ? hw.getNotes()  : null,
-                    chords: (hw && hw.getChords) ? hw.getChords() : null,
-                };
+                // Pinned at song:ended — getNotes()/getChords() return {} once the
+                // user navigates away, same as getSongInfo(). Filtered + mastery —
+                // see _ndTrainingChartSnapshot for why.
+                const chartAtEnd = _ndTrainingChartSnapshot();
                 // Pin the audio counters too — saveRecordingNow() resets
                 // _recTotalSamples / _recCappedAt once the WAV POST
                 // succeeds, and that runs before _uploadTrainingBundle
@@ -13536,7 +16632,7 @@ function createNoteDetector(options = {}) {
         if (!detectPreference) return 'detect off (user)';
         if (_calDoneThisPlay) return 'already done this play';
         if (typeof window.setAvOffsetMs !== 'function') return 'no window.setAvOffsetMs';
-        const notes = (hw && hw.getNotes) ? hw.getNotes() : null;
+        const notes = _ndCalibrationNotes();
         if (!notes || !notes.length) return 'no notes';
         const geom = { arrangement: currentArrangement, stringCount: currentStringCount, offsets: tuningOffsets, capo };
         const r = _ndCalibrateOffsetMs(_calDetections, notes, geom, timingHitThreshold, pitchTolerance, {});
@@ -14131,15 +17227,157 @@ function createNoteDetector(options = {}) {
     // (fewer than 5 judgments) — callers deferring the summary use this
     // to know whether there is actually an overlay to reveal later.
     function showSummary(opts) {
+        if (!_summaryWorthy()) return false;
         const total = hits + misses;
-        if (total < 5) return false;
 
         const existing = instanceRoot.querySelector('.nd-summary-overlay');
-        if (existing) existing.remove();
+        if (existing) { existing.remove(); _ndAutoExitRelease = null; }
 
         const accuracy = Math.round((hits / total) * 100);
         const grade = _ndGradeFor(accuracy);
         const fullCombo = misses === 0;
+
+        // Song identity for the card + the shareable image. Captured at BUILD
+        // time: by the time the user taps a button the host may have navigated
+        // and getSongInfo() would return {}. arrangement_index + filename feed
+        // the Retry path (same song, same instrument).
+        const _summaryHw = resolveHw();
+        const _summaryInfo = (_summaryHw && _summaryHw.getSongInfo)
+            ? (_summaryHw.getSongInfo() || {}) : {};
+        const songTitle = _summaryInfo.title ? String(_summaryInfo.title) : '';
+        const songArtist = _summaryInfo.artist ? String(_summaryInfo.artist) : '';
+        const instrument = _ndInstrumentLabel(_summaryInfo.arrangement);
+        const arrangementIndex = Number.isFinite(_summaryInfo.arrangement_index)
+            ? _summaryInfo.arrangement_index : undefined;
+        const retryFilename = _ndShared.currentFilename || '';
+        const canRetry = !!retryFilename && typeof window.playSong === 'function';
+        const artUrl = _ndSongArtUrl(retryFilename);
+        // "Beat your best" delta: read the stored best for THIS song+arrangement
+        // BEFORE recording the current run, so a natural-end take shows a true
+        // "vs your best" figure. Persist only on the natural song-end completion
+        // (claimAutoExit) — a manual/forced re-show must not bank a take.
+        const _bestId = _ndSongBestId(retryFilename, arrangementIndex);
+        const _prevBest = retryFilename ? _ndReadSongBest(_bestId) : null;
+        const _bestDelta = _ndComputeBestDelta(_prevBest, { accuracy });
+        if (retryFilename && opts && opts.claimAutoExit) {
+            _ndWriteSongBest(_bestId, { accuracy, score, bestStreak });
+        }
+        // Only render the line once a prior best exists (you can't beat a best
+        // you don't have yet). Guilt-guarded: gain → green "New best"; tie →
+        // neutral "Matched"; lower → just your standing best, never a red −N%.
+        let bestHtml = '';
+        if (_prevBest) {
+            let cls = 'nd-sum-best', txt;
+            if (_bestDelta.newBest) {
+                cls += ' nd-sum-best--up';
+                txt = `★ New best · +${_bestDelta.accDelta}% accuracy`;
+            } else if (_bestDelta.accDelta === 0) {
+                txt = `Matched your best · ${_bestDelta.bestAcc}%`;
+            } else {
+                txt = `Your best · ${_bestDelta.bestAcc}%`;
+            }
+            bestHtml = `<div class="${cls}">${_ndEscapeHtml(txt)}</div>`;
+        }
+        // Section time ranges (for the per-section "Practice This Section"
+        // loop buttons). Captured now from the live highway — getSections()
+        // returns [{time,name}] in chart order; a section's end is the next
+        // section's start (or the song's end). First occurrence wins for a
+        // repeated name (sectionStats dedupes by name).
+        const _hwSections = (_summaryHw && _summaryHw.getSections)
+            ? (_summaryHw.getSections() || []) : [];
+        const _sectionRange = (name) => {
+            for (let i = 0; i < _hwSections.length; i++) {
+                if (!_hwSections[i] || _hwSections[i].name !== name) continue;
+                const start = Number(_hwSections[i].time);
+                if (!Number.isFinite(start)) return null;
+                let end = (i + 1 < _hwSections.length) ? Number(_hwSections[i + 1].time) : NaN;
+                if (!Number.isFinite(end) || end <= start) {
+                    let d = Number(_summaryInfo.duration) || 0;
+                    if (d > 6000) d /= 1000;
+                    end = (d > start) ? d : start + 30;
+                }
+                return { start, end };
+            }
+            return null;
+        };
+        const shareSections = sectionStats.map((s) => {
+            const t = s.hits + s.misses;
+            return { name: s.name, acc: t > 0 ? Math.round((s.hits / t) * 100) : 0 };
+        });
+        // Contextual hero CTA: pick which action gets the primary slot from the
+        // shape of the result. Sections with no notes contribute acc:null so a
+        // never-reached section can't masquerade as the weakest. When the pick
+        // is a section drill we must also know its loop range — fall back to a
+        // plain Retry hero if the range is unknown.
+        const _heroSectionInput = sectionStats.map((s) => {
+            const t = s.hits + s.misses;
+            return { name: s.name, acc: t > 0 ? Math.round((s.hits / t) * 100) : null };
+        });
+        const _heroPick = _ndPickHeroAction({ accuracy, canRetry, sections: _heroSectionInput });
+        let _heroRange = null;
+        if (_heroPick.kind === 'practice-section') {
+            _heroRange = _sectionRange(_heroPick.sectionName);
+            // No loop range for the section → fall back to a plain Retry hero;
+            // drop the section reason too, so the line can't say "drill <X>"
+            // while the rendered hero is actually Retry.
+            if (!_heroRange) { _heroPick.kind = 'retry'; _heroPick.reason = ''; }
+        }
+        const _heroIsSection = _heroPick.kind === 'practice-section';
+        const heroReasonHtml = _heroPick.reason
+            ? `<div class="nd-sum-hero-reason">${_ndEscapeHtml(_heroPick.reason)}</div>`
+            : '';
+        // Positive replacement for the (punishing) Misses cell: your best
+        // section → else the song length → else the note total. `extraValue`
+        // is the compact form for the share strip; `extraValueFull` carries
+        // the section name where the popup has room.
+        let _topSec = null;
+        for (const s of sectionStats) {
+            const t = s.hits + s.misses;
+            if (t <= 0) continue;
+            const acc = Math.round((s.hits / t) * 100);
+            if (!_topSec || acc > _topSec.acc) _topSec = { name: s.name, acc };
+        }
+        let _durSec = Number(_summaryInfo.duration) || 0;
+        if (_durSec > 6000) _durSec /= 1000;   // guard ms vs s (no song is >100 min)
+        const _fmtDur = (n) => {
+            n = Math.max(0, Math.round(n));
+            return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
+        };
+        let extraLabel, extraValue, extraValueFull;
+        if (_topSec) {
+            extraLabel = 'Top Section';
+            extraValue = _topSec.name;        // share card: section name
+            extraValueFull = _topSec.name;    // popup: section name too (was name · %)
+        } else if (_durSec > 0) {
+            extraLabel = 'Length'; extraValue = _fmtDur(_durSec); extraValueFull = extraValue;
+        } else {
+            extraLabel = 'Notes'; extraValue = String(total); extraValueFull = extraValue;
+        }
+        const shareData = {
+            title: songTitle, artist: songArtist, instrument, artUrl,
+            accuracy, score, hits, misses, bestStreak, maxMultiplier, fullCombo,
+            sections: shareSections, extraLabel, extraValue,
+        };
+        // Auto-save the card to disk if the user opted in. Only the natural
+        // song-end path passes autoSave (api.showSummary() / manual shows do
+        // not), so this fires once per completed song. Fire-and-forget + silent
+        // — the summary overlay is already on screen, the PNG lands in the
+        // configured (or default "feedBack Cards") folder, and the server keeps
+        // every take. instanceRoot carries data-nd-skin so the card themes right.
+        if (opts && opts.autoSave) {
+            try { _ndSaveCard(shareData, instanceRoot, { auto: true }); } catch (e) {}
+        }
+        const metaSub = [songArtist, instrument].filter(Boolean).join(' · ');
+        const songMetaHtml = (songTitle || metaSub)
+            ? `<div class="nd-sum-songmeta">
+                <div class="nd-sum-song-text">${
+                    songTitle ? `<div class="nd-sum-song-title">${_ndEscapeHtml(songTitle)}</div>` : ''
+                }${
+                    metaSub ? `<div class="nd-sum-song-sub">${_ndEscapeHtml(metaSub)}</div>` : ''
+                }</div>${
+                    artUrl ? `<img class="nd-sum-art" alt="" src="${artUrl}">` : ''
+                }</div>`
+            : '';
 
         let sectionHtml = '';
         if (sectionStats.length > 0) {
@@ -14147,16 +17385,45 @@ function createNoteDetector(options = {}) {
             for (const sec of sectionStats) {
                 const secTotal = sec.hits + sec.misses;
                 const secAcc = secTotal > 0 ? Math.round((sec.hits / secTotal) * 100) : 0;
-                const cls = secAcc >= 90 ? 'nd-bar-good' : secAcc >= 70 ? 'nd-bar-mid' : 'nd-bar-bad';
+                // Green only at 90%+; everything below is amber ("to improve").
+                // Never a failure red.
+                const cls = secAcc >= 90 ? 'nd-bar-good' : 'nd-bar-mid';
+                // Per-section practice button: loops that section's time range
+                // on replay. Only when we can re-launch the song AND we know the
+                // section's bounds.
+                const range = canRetry ? _sectionRange(sec.name) : null;
+                const practiceBtn = range
+                    ? `<button type="button" class="nd-sum-practice" data-start="${range.start}" data-end="${range.end}" title="Loop this section to practice it">Practice</button>`
+                    : '';
                 sectionHtml += `
                     <div class="nd-sum-bar-row">
                         <span class="nd-sum-bar-label">${_ndEscapeHtml(sec.name)}</span>
                         <div class="nd-sum-bar-track"><div class="nd-sum-bar-fill ${cls}" style="--nd-bar-w:${secAcc}%"></div></div>
                         <span class="nd-sum-bar-val">${secAcc}%</span>
+                        ${practiceBtn}
                     </div>
                 `;
             }
             sectionHtml += '</div>';
+        }
+
+        // "Focus next" — name the weakest section as a next step, not a failure
+        // (the growth-oriented replacement for a punishing letter grade). Only
+        // when a section sits meaningfully below a clean pass. Suppressed when
+        // the contextual hero is already a drill of that same section (the hero
+        // button + its reason line say it more actionably — no need to repeat).
+        let focusHtml = '';
+        if (sectionStats.length > 0 && !_heroIsSection) {
+            let weakest = null;
+            for (const sec of sectionStats) {
+                const t = sec.hits + sec.misses;
+                if (t <= 0) continue;
+                const acc = Math.round((sec.hits / t) * 100);
+                if (!weakest || acc < weakest.acc) weakest = { name: sec.name, acc };
+            }
+            if (weakest && weakest.acc < 90) {
+                focusHtml = `<div class="nd-sum-focus"><span class="nd-sum-focus-label">Focus next</span>${_ndEscapeHtml(weakest.name)} · ${weakest.acc}%</div>`;
+            }
         }
 
         // Miss-category breakdown (#254 follow-up) — bars sum to total misses
@@ -14224,49 +17491,196 @@ function createNoteDetector(options = {}) {
             && returnSnap.previousFilename);
 
         const overlay = document.createElement('div');
-        overlay.className = 'nd-summary-overlay';
+        overlay.className = 'nd-summary-overlay' + (_ndResultsGlowOn() ? ' nd-glow' : '');
         // Skin attribute mirrors the instance root's so the overlay (a
         // separate top-level nd root in the CSS) themes identically.
         try { overlay.setAttribute('data-nd-skin', _ndLoadSkin()); } catch (e) {}
         overlay.style.pointerEvents = 'auto';
-        overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+        // Single dismiss path: remove the panel and, when we claimed the
+        // host's auto-exit on song end, perform the deferred return to the
+        // menu (navigateHome). Paths that navigate elsewhere themselves
+        // (Return to Previous Song) pass navigateHome=false to drop the hold
+        // without double-navigating. With the option off, _ndAutoExitRelease
+        // is null → this is just the legacy "hide the panel" behaviour.
+        const _ndDismissSummary = (navigateHome) => {
+            overlay.remove();
+            const release = _ndAutoExitRelease;
+            _ndAutoExitRelease = null;
+            if (release && navigateHome) { try { release(); } catch (e) {} }
+        };
+        // Queue-aware Up-Next strip (playlist "Play All"): when the host's
+        // play-queue has a following track, the card names it and counts
+        // down before advancing — the score stays readable and the player
+        // keeps control (Play now / Stay). Feature-detected end to end:
+        // hosts without the queue (or peekNext), or an idle queue, render
+        // the card exactly as before.
+        const _ndQueue = (window.feedBack && window.feedBack.playQueue)
+            || (window.slopsmith && window.slopsmith.playQueue) || null;
+        const _ndQueueNext = (_ndQueue && typeof _ndQueue.active === 'function'
+            && _ndQueue.active() && typeof _ndQueue.peekNext === 'function')
+            ? _ndQueue.peekNext() : null;
+        // Filename-derived label first; upgraded to the real title async.
+        const _ndQueueNextLabel = _ndQueueNext
+            ? String(_ndQueueNext.filename).split('/').pop().replace(/\.(feedpak|sloppak)$/i, '')
+            : '';
+        // End-of-set bookkeeping. A NATURAL song-end in queue context appends
+        // this song to the set log (claimAutoExit only — a manual/forced
+        // re-show of the card must not double-count a song). The current
+        // position is peekNext().index - 1; on the LAST song (queue active,
+        // nothing next) it's inferred from the log, which is exact whenever
+        // the previous song logged (the overwhelmingly common case).
+        const _ndQueueActive = !!(_ndQueue && typeof _ndQueue.active === 'function'
+            && _ndQueue.active() && typeof _ndQueue.peekNext === 'function');
+        if (_ndQueueActive && opts && opts.claimAutoExit) {
+            const _ndPrevEntry = _ndSetLog.length ? _ndSetLog[_ndSetLog.length - 1] : null;
+            _ndSetLog = _ndSetLogAppend(_ndSetLog, {
+                pos: _ndQueueNext ? (_ndQueueNext.index - 1)
+                    : (_ndPrevEntry ? _ndPrevEntry.pos + 1 : 0),
+                total: _ndQueueNext ? _ndQueueNext.total
+                    : (_ndPrevEntry ? _ndPrevEntry.total : 1),
+                filename: retryFilename,
+                title: songTitle
+                    || String(retryFilename).split('/').pop().replace(/\.sloppak$/i, ''),
+                artist: songArtist,
+                accuracy: accuracy, hits: hits, misses: misses,
+            });
+        }
+        // The set is done when the last queued song's natural card is up. Two
+        // songs minimum — a one-song "set" summary would just repeat the card.
+        const _ndSetDone = _ndQueueActive && !_ndQueueNext
+            && _ndQueueSetSummaryEnabled() && _ndSetLog.length >= 2;
+        // Scores hidden mid-queue: the card collapses (CSS) to the Up-Next
+        // countdown strip — advance on the countdown alone, per the design
+        // thread. All score DOM still exists (hidden), so every existing
+        // wiring/animation path runs unchanged.
+        const _ndScoreless = !_ndQueueShowScores() && _ndQueueActive && !!_ndQueueNext;
+        if (_ndScoreless) { try { overlay.classList.add('nd-sum-scoreless'); } catch (e) {} }
+        // End-of-set summary (the design thread's ask: averaged + per-song
+        // list). Renders INTO the existing overlay — same auto-exit hold,
+        // same dismiss path — replacing the last song's card content. Exit
+        // is the only action: the set is over, so it retires the log, clears
+        // the (already-exhausted) queue for safety, and does the real exit.
+        const _ndRenderSetSummary = () => {
+            const log = _ndSetLog.slice();
+            const avg = _ndSetLogAverage(log);
+            const src = (_ndQueue && typeof _ndQueue.source === 'function'
+                && _ndQueue.source()) || '';
+            const rows = log.map((e, i) => `
+                <div class="nd-set-row">
+                    <span class="nd-set-row-n">${i + 1}</span>
+                    <span class="nd-set-row-title">${_ndEscapeHtml(e.artist ? (e.artist + ' — ' + e.title) : e.title)}</span>
+                    <span class="nd-set-row-acc">${Number(e.accuracy) || 0}%</span>
+                </div>`).join('');
+            overlay.classList.remove('nd-sum-scoreless');
+            overlay.innerHTML = `
+                <div class="nd-sum-shell">
+                <div class="nd-sum-panel">
+                    <div class="nd-sum-header">Set Complete</div>
+                    ${src ? `<div class="nd-sum-song">${_ndEscapeHtml(src)}</div>` : ''}
+                    <div class="nd-sum-headline">
+                        <div class="nd-sum-acc"><span class="nd-sum-acc-n">${avg}</span>%<div class="nd-sum-label">Average accuracy</div></div>
+                        <div class="nd-sum-score"><span class="nd-sum-score-n">${log.length}</span><div class="nd-sum-label">Songs played</div></div>
+                    </div>
+                    <div class="nd-set-rows">${rows}</div>
+                    <div class="nd-sum-actions">
+                        <button type="button" class="nd-summary-close nd-btn nd-btn-primary">Exit Song</button>
+                    </div>
+                </div>
+                <div class="nd-sum-frame"></div>
+                </div>
+            `;
+            try { overlay.classList.add('nd-revealed'); } catch (e) {}
+            // We've swapped the card to the set-summary view. Drop the per-song
+            // reveal payload so a later _runDeferredSummary() (the startHidden
+            // path) can't animate the last song's accuracy/score into the
+            // summary's reused .nd-sum-acc-n / .nd-sum-score-n (which would show
+            // the wrong average). _animateSummary(overlay, null) then no-ops.
+            overlay._ndReveal = null;
+            const exitBtn = overlay.querySelector('.nd-summary-close');
+            if (exitBtn) exitBtn.onclick = () => {
+                _ndSetLog = [];
+                try { if (_ndQueue) _ndQueue.clear(); } catch (e) {}
+                _ndDismissSummary(true);
+            };
+        };
+        // The results card is a terminal "choose your next action" screen, not a
+        // throwaway popover: a stray click on the dim backdrop must NOT leave the
+        // song (feedBack — "clicking outside of the card leaves the song"). Exit
+        // is only via the explicit Exit Song / Retry / Return to Previous buttons.
+        // The overlay still swallows backdrop clicks (pointer-events:auto set
+        // above) so they don't reach the highway behind it; it just no longer
+        // dismisses on a misclick.
         // .nd-sum-shell wraps the (scrollable) panel so the hand-drawn frame
         // overlay (.nd-sum-frame) can sit absolutely over the panel's edges
         // without scrolling with the content.
         overlay.innerHTML = `
             <div class="nd-sum-shell">
             <div class="nd-sum-panel">
+                <canvas class="nd-sum-confetti"></canvas>
                 <div class="nd-sum-header">Song Complete</div>
-                <div class="nd-sum-grade-wrap">
-                    <canvas class="nd-sum-confetti"></canvas>
-                    <div class="nd-sum-grade" data-grade="${grade}">${grade}</div>
-                    ${fullCombo ? '<div class="nd-sum-fc">Full Combo</div>' : ''}
-                </div>
+                ${songMetaHtml}
+                ${fullCombo ? '<div class="nd-sum-fc">★ Full Combo</div>' : ''}
                 <div class="nd-sum-headline">
                     <div class="nd-sum-acc"><span class="nd-sum-acc-n">0</span>%<div class="nd-sum-label">Accuracy</div></div>
                     <div class="nd-sum-score"><span class="nd-sum-score-n">0</span><div class="nd-sum-label">Score</div></div>
                 </div>
+                ${bestHtml}
                 <div class="nd-sum-stats">
-                    <div class="nd-sum-stat" style="--row-i:0"><span class="nd-sum-stat-label">Hits</span><span class="nd-sum-stat-val nd-val-good">${hits}</span></div>
-                    <div class="nd-sum-stat" style="--row-i:1"><span class="nd-sum-stat-label">Misses</span><span class="nd-sum-stat-val nd-val-bad">${misses}</span></div>
+                    <div class="nd-sum-stat" style="--row-i:0"><span class="nd-sum-stat-label">Hits</span><span class="nd-sum-stat-val nd-val-good">${hits}/${total}</span></div>
+                    <div class="nd-sum-stat" style="--row-i:1"><span class="nd-sum-stat-label">${_ndEscapeHtml(extraLabel)}</span><span class="nd-sum-stat-val nd-val-accent">${_ndEscapeHtml(extraValueFull)}</span></div>
                     <div class="nd-sum-stat" style="--row-i:2"><span class="nd-sum-stat-label">Best Streak</span><span class="nd-sum-stat-val nd-val-accent">${bestStreak}</span></div>
                     <div class="nd-sum-stat" style="--row-i:3"><span class="nd-sum-stat-label">Max Multiplier</span><span class="nd-sum-stat-val nd-val-accent">×${maxMultiplier}</span></div>
                 </div>
                 <div class="nd-sum-xp hidden"></div>
                 ${breakdownHtml}
+                ${focusHtml}
                 ${sectionHtml}
                 ${diagnosticPlayHtml}
+                <div class="nd-sum-share">
+                    <button type="button" class="nd-summary-copy nd-btn"
+                            title="Copy a shareable score card to the clipboard">Copy card</button>
+                    <button type="button" class="nd-summary-save nd-btn"
+                            title="Save the score card as a PNG">⤓ Save</button>
+                </div>
+                ${heroReasonHtml}
+                ${_ndQueueNext ? `
+                <div class="nd-sum-upnext">
+                    <span class="nd-sum-upnext-meta">Up next (${_ndQueueNext.index + 1} of ${_ndQueueNext.total})</span>
+                    <span class="nd-sum-upnext-title">${_ndEscapeHtml(_ndQueueNextLabel)}</span>
+                    <span class="nd-sum-upnext-count"></span>
+                    <span class="nd-sum-upnext-btns">
+                        <button type="button" class="nd-summary-next nd-btn nd-btn-primary">▶ Play now</button>
+                        <button type="button" class="nd-summary-stay nd-btn">⏸ Stay</button>
+                    </span>
+                </div>` : (_ndSetDone ? `
+                <div class="nd-sum-upnext">
+                    <span class="nd-sum-upnext-meta">Set complete (${_ndSetLog.length} songs)</span>
+                    <span class="nd-sum-upnext-title">Average accuracy ${_ndSetLogAverage(_ndSetLog)}%</span>
+                    <span class="nd-sum-upnext-btns">
+                        <button type="button" class="nd-summary-setsum nd-btn nd-btn-primary">View set summary</button>
+                    </span>
+                </div>` : '')}
                 <div class="nd-sum-actions">
                     ${showReturnPrevBtn ? `
                     <button type="button" class="nd-summary-return-prev nd-btn">
                         Return to Previous Song
                     </button>` : ''}
                     ${tuningMode ? `
-                    <button class="nd-summary-download nd-btn nd-btn-primary">
+                    <button class="nd-summary-download nd-btn">
                         Download Diagnostic JSON
                     </button>` : ''}
-                    <button class="nd-summary-close nd-btn">
-                        Close
+                    ${_heroIsSection ? `
+                    <button type="button" class="nd-summary-hero-practice nd-btn nd-btn-primary"
+                            data-start="${_heroRange.start}" data-end="${_heroRange.end}"
+                            title="Loop ${_ndEscapeHtml(_heroPick.sectionName)} to practice it">
+                        Practice: ${_ndEscapeHtml(_heroPick.sectionName)}
+                    </button>` : ''}
+                    ${canRetry ? `
+                    <button type="button" class="nd-summary-retry nd-btn${_heroIsSection ? '' : ' nd-btn-primary'}">
+                        Retry Song
+                    </button>` : ''}
+                    <button type="button" class="nd-summary-close nd-btn${canRetry ? '' : ' nd-btn-primary'}">
+                        Exit Song
                     </button>
                 </div>
             </div>
@@ -14274,14 +17688,197 @@ function createNoteDetector(options = {}) {
             </div>
         `;
         const closeBtn = overlay.querySelector('.nd-summary-close');
-        if (closeBtn) closeBtn.onclick = () => overlay.remove();
+        if (closeBtn) closeBtn.onclick = () => _ndDismissSummary(true);
+        // Up-Next wiring. Advancing is OURS — playQueue.advance() directly,
+        // never the host's queue-aware close wrapper: we drop the auto-exit
+        // hold WITHOUT navigating (the host's generation guard makes a stale
+        // handle harmless) and remove the card first so it can't linger over
+        // the next song. Exit Song becomes a REAL exit: clearing the queue
+        // first leaves the wrapper nothing to advance to, so it returns to
+        // the menu — before this, the button labelled "Exit" silently played
+        // the next track, which is exactly the confusion the tester hit.
+        if (_ndQueueNext) {
+            const nextBtn = overlay.querySelector('.nd-summary-next');
+            const stayBtn = overlay.querySelector('.nd-summary-stay');
+            const countEl = overlay.querySelector('.nd-sum-upnext-count');
+            const titleEl = overlay.querySelector('.nd-sum-upnext-title');
+            try {
+                // Encode each path segment but preserve the '/' separators —
+                // the {filename:path} route matches on the real slashes, so a
+                // whole-string encodeURIComponent (%2F) would miss nested paths.
+                const _ndNextUrl = String(_ndQueueNext.filename)
+                    .split('/').map(encodeURIComponent).join('/');
+                fetch('/api/song/' + _ndNextUrl)
+                    .then((r) => (r && r.ok ? r.json() : null))
+                    .then((m) => {
+                        if (m && m.title && titleEl && titleEl.isConnected) {
+                            titleEl.textContent = m.artist ? (m.artist + ' — ' + m.title) : m.title;
+                        }
+                    })
+                    .catch(() => {});
+            } catch (e) {}
+            let _ndAdvanceTimer = null;
+            const _ndStopCountdown = () => {
+                if (_ndAdvanceTimer) { clearInterval(_ndAdvanceTimer); _ndAdvanceTimer = null; }
+                if (countEl) countEl.textContent = '';
+                if (stayBtn) stayBtn.style.display = 'none';
+            };
+            const _ndQueueAdvance = () => {
+                // Idempotent: once the card is gone (a prior advance, or another
+                // path closed it) never advance again — guards a double-click on
+                // Play now and a delay-0 setTimeout that fires after a close.
+                if (!overlay.isConnected) return;
+                _ndStopCountdown();
+                _ndAutoExitRelease = null;      // drop the hold without navigating
+                overlay.remove();
+                try { _ndQueue.advance(); } catch (e) {}
+            };
+            if (nextBtn) nextBtn.onclick = _ndQueueAdvance;
+            if (stayBtn) stayBtn.onclick = _ndStopCountdown;
+            let _ndSecsLeft = _ndQueueDelaySeconds();
+            // Start the countdown only once the card is actually visible. A card
+            // built hidden (startHidden — the training-recording flow) must NOT
+            // count down (or, at delay 0, advance) while off-screen, or the queue
+            // could move on before the user ever sees the score. _runDeferredSummary
+            // fires this on reveal; a visible card starts it immediately.
+            const _ndStartUpNext = () => {
+                if (_ndSecsLeft <= 0) {
+                    // 0 = the user chose instant advance; defer past the current
+                    // render so teardown never races the card's own setup.
+                    setTimeout(_ndQueueAdvance, 0);
+                    return;
+                }
+                if (countEl) countEl.textContent = 'starting in ' + Math.ceil(_ndSecsLeft) + 's';
+                _ndAdvanceTimer = setInterval(() => {
+                    // Another path (Retry / Return to Previous / Exit) closed
+                    // the card — stop counting, never advance underneath it.
+                    if (!overlay.isConnected) { _ndStopCountdown(); return; }
+                    _ndSecsLeft -= 1;
+                    if (_ndSecsLeft <= 0) { _ndQueueAdvance(); return; }
+                    if (countEl) countEl.textContent = 'starting in ' + Math.ceil(_ndSecsLeft) + 's';
+                }, 1000);
+            };
+            if (opts && opts.startHidden) { overlay._ndStartUpNext = _ndStartUpNext; }
+            else { _ndStartUpNext(); }
+            if (closeBtn) closeBtn.onclick = () => {
+                _ndStopCountdown();
+                try { _ndQueue.clear(); } catch (e) {}
+                _ndDismissSummary(true);
+            };
+        }
+        // Last queued song: the strip's "View set summary" swaps the card to
+        // the set summary in place; Exit — with or without viewing it —
+        // retires the finished set's log so a later run can't inherit it.
+        // (No conflict with the queue-mode Exit override above: _ndSetDone
+        // implies there is no next track, so that branch didn't run.)
+        if (_ndSetDone) {
+            const setsumBtn = overlay.querySelector('.nd-summary-setsum');
+            if (setsumBtn) setsumBtn.onclick = _ndRenderSetSummary;
+            if (closeBtn) closeBtn.onclick = () => {
+                _ndSetLog = [];
+                _ndDismissSummary(true);
+            };
+        }
+        // Album-art thumbnail: drop it (and collapse the gap) if the song has
+        // no art — the endpoint 404s and we don't want a broken-image glyph.
+        const artImgEl = overlay.querySelector('.nd-sum-art');
+        if (artImgEl) artImgEl.onerror = () => { try { artImgEl.remove(); } catch (e) {} };
+        // Copy card / Save — render the share image in the active skin.
+        const copyBtn = overlay.querySelector('.nd-summary-copy');
+        if (copyBtn) copyBtn.onclick = () => _ndShareCardClick(copyBtn, 'copy', shareData, overlay);
+        const saveBtn = overlay.querySelector('.nd-summary-save');
+        if (saveBtn) saveBtn.onclick = () => _ndShareCardClick(saveBtn, 'download', shareData, overlay);
+        // Retry Song — replay the same song + same arrangement (instrument).
+        // Mirrors the Return-to-Previous-Song handler: we navigate ourselves,
+        // so drop the auto-exit hold up front and only fall back to releasing
+        // it (→ menu) if playSong rejects, leaving the user stranded.
+        const retryBtn = overlay.querySelector('.nd-summary-retry');
+        if (retryBtn) {
+            retryBtn.onclick = () => {
+                if (!canRetry) { _ndDismissSummary(true); return; }
+                const release = _ndAutoExitRelease;
+                _ndAutoExitRelease = null;
+                overlay.remove();
+                const _fallback = () => { if (release) { try { release(); } catch (e) {} } };
+                try {
+                    const p = window.playSong(
+                        encodeURIComponent(retryFilename),
+                        arrangementIndex,
+                        { bridge: false },
+                    );
+                    if (p && typeof p.then === 'function') {
+                        p.catch((e) => {
+                            console.warn('[note_detect] retry song failed:',
+                                e && e.message ? e.message : e);
+                            _fallback();
+                        });
+                    }
+                } catch (e) {
+                    console.warn('[note_detect] retry song failed:',
+                        e && e.message ? e.message : e);
+                    _fallback();
+                }
+            };
+        }
+        // Per-section "Practice This Section" — replay the song with a loop
+        // armed over that section's time range. Uses the host's load-and-loop
+        // handoff (window._pendingHighwayLoop), the same mechanism the editor's
+        // "Loop in 3D" uses: stash the loop, call playSong, and the host arms
+        // the loop + starts playback once the chart is ready.
+        // Includes the contextual hero "Practice: <section>" button — it carries
+        // the same data-start/data-end, so it reuses this exact loop launcher.
+        (overlay.querySelectorAll('.nd-sum-practice, .nd-summary-hero-practice') || []).forEach((pBtn) => {
+            pBtn.onclick = () => {
+                if (!canRetry) { _ndDismissSummary(true); return; }
+                const a = Number(pBtn.dataset.start), b = Number(pBtn.dataset.end);
+                const release = _ndAutoExitRelease;
+                _ndAutoExitRelease = null;
+                overlay.remove();
+                const _fallback = () => { if (release) { try { release(); } catch (e) {} } };
+                try {
+                    if (Number.isFinite(a) && Number.isFinite(b) && b > a) {
+                        // returnCtx:null → host applies the loop to the next song
+                        // that becomes ready (the one we're about to load).
+                        window._pendingHighwayLoop = { a, b, returnCtx: null };
+                    }
+                    const p = window.playSong(
+                        encodeURIComponent(retryFilename), arrangementIndex, { bridge: false },
+                    );
+                    if (p && typeof p.then === 'function') {
+                        p.catch((e) => {
+                            console.warn('[note_detect] practice section failed:',
+                                e && e.message ? e.message : e);
+                            try { window._pendingHighwayLoop = null; } catch (_) {}
+                            _fallback();
+                        });
+                    }
+                } catch (e) {
+                    console.warn('[note_detect] practice section failed:',
+                        e && e.message ? e.message : e);
+                    try { window._pendingHighwayLoop = null; } catch (_) {}
+                    _fallback();
+                }
+            };
+        });
         const returnPrevBtn = overlay.querySelector('.nd-summary-return-prev');
         if (returnPrevBtn) {
             returnPrevBtn.onclick = () => {
+                // This button does its own navigation, so don't let the
+                // auto-exit releaser fire on success. But keep it as a
+                // fallback: if returning to the previous song fails (resolves
+                // false or throws) the host timer was already cancelled by our
+                // hold, so without this the user is stranded on the ended song
+                // — release it to fall back to the menu.
+                const release = _ndAutoExitRelease;
+                _ndAutoExitRelease = null;
                 overlay.remove();
-                _ndReturnToPreviousSongAfterDiagnostic().catch((e) => {
+                const _fallback = () => { if (release) { try { release(); } catch (e) {} } };
+                _ndReturnToPreviousSongAfterDiagnostic().then((ok) => {
+                    if (!ok) _fallback();
+                }).catch((e) => {
                     console.warn('[note_detect] return to previous song failed:',
                         e && e.message ? e.message : e);
+                    _fallback();
                 });
             };
         }
@@ -14291,13 +17888,32 @@ function createNoteDetector(options = {}) {
         // (startHidden) summary is revealed after a new song's playSong hook
         // may have reset the live counters, so _runDeferredSummary() must
         // not re-read them.
-        overlay._ndReveal = { accuracy, score, grade };
+        overlay._ndReveal = { accuracy, score, fullCombo };
         // startHidden: built now (so the stats are this song's) but kept
         // out of view until _runDeferredSummary() reveals it — used when
         // a training consent modal is taking the screen on song:ended.
         if (opts && opts.startHidden) overlay.style.display = 'none';
         instanceRoot.appendChild(overlay);
         if (!(opts && opts.startHidden)) _animateSummary(overlay, overlay._ndReveal);
+
+        // Host global autoplay/auto-exit handoff: only the natural song-end
+        // summary (claimAutoExit) claims the host's deferred return — so it
+        // fires when the user dismisses this panel (_ndDismissSummary) rather
+        // than after the host's short grace timer would otherwise bounce them
+        // to the menu mid-results. autoplayExit / holdAutoExit are absent on
+        // older cores → legacy behaviour. Manual + disable()-triggered
+        // summaries pass no claimAutoExit and never hold.
+        if (opts && opts.claimAutoExit && window.slopsmith
+            && window.slopsmith.autoplayExit
+            && typeof window.slopsmith.holdAutoExit === 'function') {
+            try { _ndAutoExitRelease = window.slopsmith.holdAutoExit(); } catch (e) {}
+        }
+
+        // Scores hidden + set complete: the set summary IS the score surface
+        // in that mode, so swap the card to it immediately. Placed after the
+        // hold claim on purpose — the summary relies on the same deferred
+        // return the card does (Exit navigates via _ndDismissSummary).
+        if (_ndSetDone && !_ndQueueShowScores()) _ndRenderSetSummary();
 
         publishToJournal(accuracy);
         return true;
@@ -14344,7 +17960,9 @@ function createNoteDetector(options = {}) {
                 requestAnimationFrame(tick);
             } else {
                 setFinal();
-                if (vals.grade === 'S' || vals.grade === 'A') _runConfetti(overlay);
+                // Celebrate genuine wins (a clean run, or a strong pass) — reward
+                // the work, never tied to a pass/fail grade.
+                if (vals.fullCombo || vals.accuracy >= 90) _runConfetti(overlay);
             }
         };
         requestAnimationFrame(tick);
@@ -14451,6 +18069,28 @@ function createNoteDetector(options = {}) {
         disable,
         destroy,
         isEnabled: () => enabled,
+        // Drill conductor (speed/goal orchestrator, ported from slopsmith
+        // 1.39.1). startDrill(start, end, {label, focus, goal, speedLadder,
+        // expandContext, maxExpansions}) arms a slowed A-B loop and steps the
+        // speed up as the player clears the accuracy goal, graduating at full
+        // speed. startDrillHere() is the center-anchored entry (drill around
+        // the playhead). endDrill() bails early. getConductorState drives
+        // external HUDs / tests.
+        startDrill,
+        startDrillHere,
+        endDrill,
+        isDrilling: () => drillConductorActive,
+        getConductorState: () => ({
+            active: drillConductorActive,
+            label: drillConductorLabel,
+            focus: drillConductorFocus,
+            goal: drillConductorGoal,
+            best: drillConductorBest,
+            rung: drillConductorRung,
+            ladder: drillConductorLadder ? drillConductorLadder.slice() : null,
+            speed: drillConductorLadder ? (drillConductorLadder[drillConductorRung] || null) : null,
+            range: drillConductorRange ? { ...drillConductorRange } : null,
+        }),
         // Register (or clear, with null) a note set to verify against the live
         // audio every frame, independent of the chart playhead. Emits
         // notedetect:verify { isHit, score, ... } on a hit. Lets a frozen-
@@ -14589,6 +18229,21 @@ function createNoteDetector(options = {}) {
         getVerifierOffset,
         injectButton,
         showSummary,
+        // ── Public results-card API (consumed by other plugins, e.g. Virtuoso)
+        // Render / copy / save the shareable results card from a caller-supplied
+        // data object so any plugin reuses ONE canonical card implementation
+        // instead of duplicating it. `data` fields (all optional): eyebrow,
+        // hero (or title), artist, instrument, artUrl, accuracy, score, hits,
+        // misses, bestStreak, maxMultiplier, fullCombo, sections [{name,acc}],
+        // extraLabel/extraValue, stats [{label,value,color}] (overrides the
+        // default stat strip), brand (footer). `opts.overlayEl` supplies the
+        // skin palette (defaults to note_detect's neon when omitted).
+        renderResultsCard: (data, opts) =>
+            _ndRenderShareCard(data || {}, (opts && opts.overlayEl) || null),
+        copyResultsCard: (data, opts) =>
+            _ndShareCardAction(data || {}, 'copy', (opts && opts.overlayEl) || null),
+        saveResultsCard: (data, opts) =>
+            _ndSaveCard(data || {}, (opts && opts.overlayEl) || null),
         // Diagnostic export (#254 follow-up). `downloadDiagnostic()`
         // triggers a browser file save of the current session's
         // breakdown + capped event log; `getDiagnostic()` returns the
@@ -14773,6 +18428,11 @@ function createNoteDetector(options = {}) {
         // headless run can see whether the log fills and why calibrate no-ops.
         _calDebug: () => ({ detections: _calDetections.length, subscribed: _calSubscribed, autoCalibrate, isDefault, notes: (hw && hw.getNotes) ? (hw.getNotes() || []).length : -1 }),
         _calDetectionsDump: () => _calDetections.slice(),
+        // Anchors the A/V sweep will actually use — singles, or the chord
+        // constituents when a reduced difficulty leaves no singles (feedback#226).
+        _calibrationNotes: () => _ndCalibrationNotes(),
+        // The chart + difficulty the training bundle would pin for this take.
+        _trainingChartSnapshot: () => _ndTrainingChartSnapshot(),
         _runAutoCalibrate: () => _ndRunAutoCalibrate(),
         // Lifecycle-test hooks: inspect/seed the calibration take without the
         // audio pipeline, so the song:play/pause/loaded reset+resume rules are
@@ -14855,6 +18515,14 @@ function createNoteDetector(options = {}) {
         _unbindDrillEvents: _drillUnbindEvents,
         _drillSyncFromLoopState: _drillSyncFromLoopState,
         _recordJudgment: recordJudgment,
+        // Position-aware score-recompute test hooks. _recomputeScoreToPosition
+        // drives the rebuild directly; _bind/_unbindSeekResetEvents let tests
+        // pin the song:seek listener-count contract without going through
+        // enable()'s audio pipeline. Production binds from enable(), unbinds
+        // from destroy().
+        _recomputeScoreToPosition: _recomputeScoreToPosition,
+        _bindSeekResetEvents: _seekResetBindEvents,
+        _unbindSeekResetEvents: _seekResetUnbindEvents,
         // End-of-song summary hooks. Exposed alongside the drill hooks
         // so tests can pin the song:ended listener-count contract
         // (drill alone = 1; drill + end-of-song = 2) without going
@@ -14935,6 +18603,12 @@ function createNoteDetector(options = {}) {
                 if (Number.isFinite(s.pitchHitThreshold))   pitchHitThreshold   = s.pitchHitThreshold;
                 if (Number.isFinite(s.timingTolerance))     timingTolerance     = s.timingTolerance;
                 if (Number.isFinite(s.timingHitThreshold))  timingHitThreshold  = s.timingHitThreshold;
+                // Floor here as the runtime path does (see ~L2378): a
+                // programmatic 0/negative clean threshold would otherwise be
+                // accepted, degenerating the clean band. Upper clamp (≤ hit
+                // threshold) is re-enforced at the end of this setter.
+                if (Number.isFinite(s.cleanTimingThreshold)) cleanTimingThreshold = Math.max(0.01, s.cleanTimingThreshold);
+                if (Number.isFinite(s.cleanPitchThreshold))  cleanPitchThreshold  = Math.max(1, s.cleanPitchThreshold);
                 if (Number.isFinite(s.chordTimingHitThreshold)) {
                     // Clamp here too — _harness is a Node-only entrypoint
                     // (harness.js + regression.js drive scoring through it)
@@ -14946,8 +18620,13 @@ function createNoteDetector(options = {}) {
                     chordTimingHitThreshold = Math.max(timingHitThreshold, Math.min(timingTolerance, s.chordTimingHitThreshold));
                 }
                 if (Number.isFinite(s.chordHitRatio))       chordHitRatio       = s.chordHitRatio;
+                if (s.autoDrillMisses !== undefined) {
+                    const _adn = parseInt(s.autoDrillMisses, 10);
+                    _autoDrillMisses = (Number.isFinite(_adn) && _adn > 0) ? _adn : 0;
+                }
                 if (Number.isFinite(s.latencyOffset))       latencyOffset       = s.latencyOffset;
                 if (Number.isFinite(s.inputGain))           inputGain           = s.inputGain;
+                if (Number.isFinite(s.engineInputGain))     engineInputGain     = Math.max(0.1, Math.min(5, s.engineInputGain));
                 // Re-enforce timing-threshold invariants at the END of the
                 // setter. A harness caller can legitimately update only
                 // `timingHitThreshold` or `timingTolerance` between scoring
@@ -14957,7 +18636,18 @@ function createNoteDetector(options = {}) {
                 if (timingHitThreshold > timingTolerance) timingHitThreshold = timingTolerance;
                 if (chordTimingHitThreshold < timingHitThreshold) chordTimingHitThreshold = timingHitThreshold;
                 if (chordTimingHitThreshold > timingTolerance)    chordTimingHitThreshold = timingTolerance;
+                // Clean thresholds live strictly inside the hit window.
+                if (cleanTimingThreshold > timingHitThreshold) cleanTimingThreshold = timingHitThreshold;
+                if (cleanPitchThreshold > pitchHitThreshold)   cleanPitchThreshold = pitchHitThreshold;
             },
+            // Read back the (clamped) tolerance/threshold state so a
+            // headless caller / test can assert the clamps held.
+            getSettings: () => ({
+                pitchTolerance, pitchHitThreshold,
+                timingTolerance, timingHitThreshold,
+                chordTimingHitThreshold,
+                cleanTimingThreshold, cleanPitchThreshold,
+            }),
         },
     };
 
@@ -15034,6 +18724,10 @@ function createNoteDetector(options = {}) {
         };
         setTimeout(() => autoEnableAttempt(1), 0);
     }
+
+    // Bind the input-dropout watchdog here (not in startAudio) so it also
+    // catches a detector that never came up. Default singleton only.
+    try { _bindScoringWatchdog(); } catch (_) {}
 
     _ndInstances.add(api);
     return api;

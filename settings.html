@@ -66,6 +66,83 @@
         </select>
     </div>
 
+    <!-- Results card & sharing. The text-glow A/B (off by default for
+         legibility; on for design review) themes the Song Complete popup AND
+         the shared card image. The save folder is where the card's "Save"
+         button writes the PNG (blank → the user's Pictures folder). Both are
+         standalone localStorage keys so screen.js reads them directly. -->
+    <div class="bg-dark-700/40 border border-gray-800 rounded-xl p-4 mb-4">
+        <h4 class="text-sm font-semibold text-gray-300 mb-2">Results card &amp; sharing</h4>
+        <label class="flex items-start gap-3 cursor-pointer select-none mb-4">
+            <input type="checkbox" id="nd-results-glow"
+                   class="mt-0.5 rounded border-gray-600 bg-dark-700 text-accent focus:ring-accent/40">
+            <span class="text-sm text-gray-300">
+                Text glow on the results card
+                <span class="block text-[11px] text-gray-500 leading-relaxed mt-1">
+                    Off by default for legibility. On adds a neon glow to the big numbers on the Song Complete popup and the shared card image — kept as an A/B option for design review.
+                </span>
+            </span>
+        </label>
+        <label class="flex items-start gap-3 cursor-pointer select-none mb-4">
+            <input type="checkbox" id="nd-autosave-card"
+                   class="mt-0.5 rounded border-gray-600 bg-dark-700 text-accent focus:ring-accent/40">
+            <span class="text-sm text-gray-300">
+                Auto-save a card after every song
+                <span class="block text-[11px] text-gray-500 leading-relaxed mt-1">
+                    Off by default. When on, a results-card PNG is saved automatically each time you finish a song &mdash; named <code>Artist - Title - date.png</code> so takes sort by song and every run is kept (nothing is overwritten). Saved to the folder below; blank &rarr; a <code>feedBack Cards</code> folder in your Pictures.
+                </span>
+            </span>
+        </label>
+        <label for="nd-save-dir" class="block text-xs text-gray-300 mb-1">Save folder for cards</label>
+        <div class="flex gap-2">
+            <input type="text" id="nd-save-dir" placeholder="(default: your Pictures folder)"
+                   class="flex-1 min-w-0 bg-dark-700 border border-gray-600 rounded-lg px-3 py-2 text-sm text-gray-200 focus:ring-accent/40 focus:border-accent">
+            <!-- Native folder picker — desktop only. The web build has no
+                 bridge, so screen.js keeps this hidden unless
+                 feedBackDesktop.pickDirectory exists; the text field is the
+                 fallback either way. -->
+            <button type="button" id="nd-save-dir-browse"
+                    class="hidden shrink-0 bg-dark-700 border border-gray-600 rounded-lg px-3 py-2 text-sm text-gray-200 hover:border-accent focus:ring-accent/40 focus:border-accent">
+                Browse&hellip;
+            </button>
+        </div>
+        <p class="text-[11px] text-gray-500 leading-relaxed mt-1">
+            Where the <strong>Save</strong> button (and auto-save, if on) write the PNG. Leave blank to use your Pictures folder (e.g. <code>C:\Users\you\Pictures</code>). Must be an absolute path.
+        </p>
+        <label for="nd-queue-delay" class="block text-xs text-gray-300 mb-1 mt-4">Playlist auto-advance delay (seconds)</label>
+        <input type="number" id="nd-queue-delay" min="0" step="1" placeholder="10"
+               class="w-32 bg-dark-700 border border-gray-600 rounded-lg px-3 py-2 text-sm text-gray-200 focus:ring-accent/40 focus:border-accent">
+        <p class="text-[11px] text-gray-500 leading-relaxed mt-1">
+            When a playlist queue has a next song, the results card counts down this long before starting it &mdash; any value you like; <code>0</code> starts the next song immediately. The card's <strong>&#9208; Stay</strong> pauses the countdown for that song, and <strong>Exit Song</strong> always leaves the playlist entirely.
+        </p>
+        <label for="nd-autodrill-misses" class="block text-xs text-gray-300 mb-1 mt-4">Auto-drill after N missed notes in a row</label>
+        <input type="number" id="nd-autodrill-misses" min="0" step="1" placeholder="0"
+               class="w-32 bg-dark-700 border border-gray-600 rounded-lg px-3 py-2 text-sm text-gray-200 focus:ring-accent/40 focus:border-accent">
+        <p class="text-[11px] text-gray-500 leading-relaxed mt-1">
+            While learning a song, drop straight into a slow-down drill loop the moment you miss this many notes in a row &mdash; no need to finish the run and read the summary. <code>0</code> = off. The drill targets the passage you just fluffed, starts slow, and speeds up as you nail it; a hit anywhere resets the counter.
+        </p>
+        <label class="flex items-start gap-3 cursor-pointer select-none mt-4">
+            <input type="checkbox" id="nd-queue-show-scores" checked
+                   class="mt-0.5 rounded border-gray-600 bg-dark-700 text-accent focus:ring-accent/40">
+            <span class="text-sm text-gray-300">
+                Show each song's score card in a playlist
+                <span class="block text-[11px] text-gray-500 leading-relaxed mt-1">
+                    On by default. Off = between playlist songs you get just the <strong>Up next</strong> countdown (Play now / Stay / Exit) with no score card &mdash; scores are still recorded for the end-of-set summary.
+                </span>
+            </span>
+        </label>
+        <label class="flex items-start gap-3 cursor-pointer select-none mt-3">
+            <input type="checkbox" id="nd-queue-set-summary" checked
+                   class="mt-0.5 rounded border-gray-600 bg-dark-700 text-accent focus:ring-accent/40">
+            <span class="text-sm text-gray-300">
+                Show an end-of-set summary after the last song
+                <span class="block text-[11px] text-gray-500 leading-relaxed mt-1">
+                    On by default. After a playlist's final song: a <strong>Set Complete</strong> card with your average accuracy and a per-song list.
+                </span>
+            </span>
+        </label>
+    </div>
+
     <!-- Auto-record toggle. A normal user setting (not advanced): every
          play is captured to static/note_detect_recordings/ for later
          analysis. Off by default; opt in here. Persisted via the plugin's
@@ -927,6 +1004,121 @@
             const nd = window.noteDetect;
             if (nd && typeof nd.setSkin === 'function') nd.setSkin(skinSel.value);
         };
+    }
+
+    // Results text glow (A/B) — standalone key the card reads directly on
+    // its next render. No live root to update; applies on the next results card.
+    const glowCb = _q('nd-results-glow');
+    if (glowCb) {
+        try { glowCb.checked = localStorage.getItem('slopsmith_notedetect_results_glow') === '1'; } catch (_) {}
+        glowCb.onchange = () => {
+            try { localStorage.setItem('slopsmith_notedetect_results_glow', glowCb.checked ? '1' : '0'); } catch (_) {}
+        };
+    }
+
+    // Auto-save a card after every song (opt-in, default OFF) — a standalone
+    // key the song-end summary reads. Reuses the save folder below.
+    const autoSaveCb = _q('nd-autosave-card');
+    if (autoSaveCb) {
+        try { autoSaveCb.checked = localStorage.getItem('slopsmith_notedetect_autosave_card') === '1'; } catch (_) {}
+        autoSaveCb.onchange = () => {
+            try { localStorage.setItem('slopsmith_notedetect_autosave_card', autoSaveCb.checked ? '1' : '0'); } catch (_) {}
+        };
+    }
+
+    // Playlist auto-advance delay (seconds) — a standalone key the results
+    // card's Up-Next countdown reads. Blank field = the default (10 s);
+    // 0 = advance immediately. Any non-negative number is accepted (the
+    // tester ask: a manual value over presets).
+    const queueDelayInput = _q('nd-queue-delay');
+    if (queueDelayInput) {
+        try {
+            const v = localStorage.getItem('slopsmith_notedetect_queue_delay');
+            if (v !== null && v !== '') queueDelayInput.value = v;
+        } catch (_) {}
+        queueDelayInput.onchange = () => {
+            try {
+                const n = parseFloat(queueDelayInput.value);
+                if (Number.isFinite(n) && n >= 0) {
+                    localStorage.setItem('slopsmith_notedetect_queue_delay', String(n));
+                } else {
+                    localStorage.removeItem('slopsmith_notedetect_queue_delay');
+                    queueDelayInput.value = '';
+                }
+            } catch (_) {}
+        };
+    }
+
+    // Auto-drill: contiguous missed notes before dropping into a drill loop
+    // (0 / blank = off). screen.js reads slopsmith_notedetect_autodrill_misses
+    // via _ndAutoDrillMissesSetting(), refreshed each song in resetScoring().
+    const autoDrillInput = _q('nd-autodrill-misses');
+    if (autoDrillInput) {
+        try {
+            const v = localStorage.getItem('slopsmith_notedetect_autodrill_misses');
+            if (v !== null && v !== '') autoDrillInput.value = v;
+        } catch (_) {}
+        autoDrillInput.onchange = () => {
+            try {
+                const n = parseInt(autoDrillInput.value, 10);
+                if (Number.isFinite(n) && n > 0) {
+                    localStorage.setItem('slopsmith_notedetect_autodrill_misses', String(n));
+                } else {
+                    localStorage.removeItem('slopsmith_notedetect_autodrill_misses');
+                    autoDrillInput.value = '';
+                }
+            } catch (_) {}
+        };
+    }
+
+    // Playlist display toggles, both default ON ('0' = off, anything else =
+    // on — the same convention the card's readers use). "Show scores" off
+    // collapses queued cards to the Up-Next countdown; "set summary" off
+    // skips the Set Complete card after the last song.
+    for (const [id, key] of [
+        ['nd-queue-show-scores', 'slopsmith_notedetect_queue_show_scores'],
+        ['nd-queue-set-summary', 'slopsmith_notedetect_queue_set_summary'],
+    ]) {
+        const box = _q(id);
+        if (!box) continue;
+        try { box.checked = localStorage.getItem(key) !== '0'; } catch (_) {}
+        box.onchange = () => {
+            try { localStorage.setItem(key, box.checked ? '1' : '0'); } catch (_) {}
+        };
+    }
+
+    // Save folder for cards — blank means "use the server default"
+    // (the user's Pictures folder), keeping the resolution server-side.
+    const saveDirInput = _q('nd-save-dir');
+    if (saveDirInput) {
+        try { saveDirInput.value = localStorage.getItem('slopsmith_notedetect_save_dir') || ''; } catch (_) {}
+        const persistSaveDir = () => {
+            try {
+                const v = saveDirInput.value.trim();
+                if (v) localStorage.setItem('slopsmith_notedetect_save_dir', v);
+                else localStorage.removeItem('slopsmith_notedetect_save_dir');
+            } catch (_) {}
+        };
+        saveDirInput.onchange = persistSaveDir;
+
+        // Browse… opens the desktop shell's native folder picker. Only the
+        // desktop build exposes the bridge (window.feedBackDesktop, or the
+        // legacy slopsmithDesktop alias); in the web testbed it's absent, so
+        // the button stays hidden and typing an absolute path is the only
+        // input. Picking a folder fills the field and persists it the same
+        // way an edit-and-blur would.
+        const browseBtn = _q('nd-save-dir-browse');
+        const desktop = (typeof window !== 'undefined')
+            ? (window.feedBackDesktop || window.slopsmithDesktop) : null;
+        if (browseBtn && desktop && typeof desktop.pickDirectory === 'function') {
+            browseBtn.classList.remove('hidden');
+            browseBtn.onclick = async () => {
+                try {
+                    const dir = await desktop.pickDirectory();
+                    if (dir) { saveDirInput.value = dir; persistSaveDir(); }
+                } catch (_) { /* dialog cancelled / unavailable */ }
+            };
+        }
     }
 
     // Training upload destination — text input that pre-fills with
